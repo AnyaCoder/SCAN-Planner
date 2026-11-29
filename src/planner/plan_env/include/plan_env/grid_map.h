@@ -8,6 +8,7 @@
 #include <cmath>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <nav_msgs/msg/odometry.hpp>
 #include <queue>
@@ -115,6 +116,7 @@ struct MappingData {
   Eigen::Vector3d ray_pos_;
   Eigen::Quaterniond ray_q_;
   Eigen::Vector3d sliding_map_frame_pos_;
+  double body_yaw_ = std::numeric_limits<double>::quiet_NaN();
 
   // depth image data
 
@@ -174,7 +176,7 @@ public:
   inline void setOccupied(Eigen::Vector3d pos);
   inline int getOccupancy(Eigen::Vector3d pos);
   inline int getOccupancy(Eigen::Vector3i id);
-  inline int getInflateOccupancy(Eigen::Vector3d pos, double yaw);
+  int getInflateOccupancy(Eigen::Vector3d pos, double yaw);
 
   inline void boundIndex(Eigen::Vector3i& id);
   inline bool isUnknown(const Eigen::Vector3i& id);
@@ -225,7 +227,8 @@ private:
   void raycastProcess();
 
   inline void inflatePoint(const Eigen::Vector3i& pt, int inf_step_xy, int inf_step_z_up, int inf_step_z_down, vector<Eigen::Vector3i>& pts);
-  inline int getInflateOccupancyFromBuffer(Eigen::Vector3d pos, const std::vector<char>& buffer);
+  double inflationRadiusScale(double yaw) const;
+  int getCylinderOccupancy(const Eigen::Vector3d& pos, double radius_scale);
   inline int getLocalIndex(int id, int dim) const;
   inline int toAddressLocal(const Eigen::Vector3i& id_l) const;
   inline int toAddressLocal(int x, int y, int z) const;
@@ -373,26 +376,6 @@ inline int GridMap::getOccupancy(Eigen::Vector3d pos) {
   posToIndex(pos, id);
 
   return md_.occupancy_buffer_[toAddress(id)] > mp_.min_occupancy_log_ ? 1 : 0;
-}
-
-inline int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw) {
-  Eigen::Vector3d heading(std::cos(yaw), std::sin(yaw), 0.0);
-  Eigen::Vector3d front = pos + mp_.double_cylinder_offset_ * heading;
-  Eigen::Vector3d rear = pos - mp_.double_cylinder_offset_ * heading;
-
-  int front_occ = getInflateOccupancyFromBuffer(front, md_.occupancy_buffer_inflate_);
-  if (front_occ != 0) return front_occ;
-
-  return getInflateOccupancyFromBuffer(rear, md_.occupancy_buffer_inflate_);
-}
-
-inline int GridMap::getInflateOccupancyFromBuffer(Eigen::Vector3d pos, const std::vector<char>& buffer) {
-  if (!isInMap(pos)) return -1;
-
-  Eigen::Vector3i id;
-  posToIndex(pos, id);
-
-  return int(buffer[toAddress(id)]);
 }
 
 inline int GridMap::getOccupancy(Eigen::Vector3i id) {

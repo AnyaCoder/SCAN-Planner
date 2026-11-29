@@ -256,6 +256,50 @@ void GridMap::rebuildInflationOffsets()
       for (int z = -inf_step_z_down; z <= inf_step_z_up; ++z)
         md_.inflate_offsets_.push_back(Eigen::Vector3i(x, y, z));
     }
+  std::stable_sort(md_.inflate_offsets_.begin(), md_.inflate_offsets_.end(),
+      [](const Eigen::Vector3i& a, const Eigen::Vector3i& b) {
+        return a.head<2>().squaredNorm() < b.head<2>().squaredNorm();
+      });
+}
+
+int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw)
+{
+  const Eigen::Vector3d offset = mp_.double_cylinder_offset_ *
+      Eigen::Vector3d(std::cos(yaw), std::sin(yaw), 0.0);
+  const double radius_scale = inflationRadiusScale(yaw);
+  const int front = getCylinderOccupancy(pos + offset, radius_scale);
+  return front != 0 ? front : getCylinderOccupancy(pos - offset, radius_scale);
+}
+
+double GridMap::inflationRadiusScale(double yaw) const
+{
+  if (!std::isfinite(md_.body_yaw_))
+    return 1.0;
+  const double turn = std::abs(std::remainder(yaw - md_.body_yaw_, 2.0 * M_PI));
+  return 0.25 + 0.75 * std::min(turn / (M_PI / 2.0), 1.0);
+}
+
+int GridMap::getCylinderOccupancy(const Eigen::Vector3d& pos, double radius_scale)
+{
+  if (!isInMap(pos))
+    return -1;
+  Eigen::Vector3i id;
+  posToIndex(pos, id);
+  const int inflated = md_.occupancy_buffer_inflate_[toAddress(id)];
+  if (!inflated || radius_scale >= 1.0)
+    return inflated;
+
+  const double radius_voxels = mp_.double_cylinder_radius_ * radius_scale * mp_.resolution_inv_;
+  const double radius_squared = radius_voxels * radius_voxels;
+  for (const auto& offset : md_.inflate_offsets_)
+  {
+    if (offset.head<2>().squaredNorm() >= radius_squared)
+      break;
+    // Inflation maps obstacle voxels to query voxels, so reverse the offset.
+    if (getOccupancy(Eigen::Vector3i(id - offset)) == 1)
+      return 1;
+  }
+  return 0;
 }
 
 void GridMap::resetAllMapData()
@@ -941,6 +985,9 @@ void GridMap::slidingMapFrameCallback(nav_msgs::msg::Odometry::ConstSharedPtr po
 {
   const geometry_msgs::msg::Point &pos = pose->pose.pose.position;
   md_.sliding_map_frame_pos_ = Eigen::Vector3d(pos.x, pos.y, pos.z);
+  const auto& q = pose->pose.pose.orientation;
+  md_.body_yaw_ = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
+                            q.w * q.w + q.x * q.x - q.y * q.y - q.z * q.z);
 }
 
 void GridMap::cloudCallback(sensor_msgs::msg::PointCloud2::ConstSharedPtr img)
@@ -1075,6 +1122,16 @@ void GridMap::publishMapInflate(bool all_info)
         indexToPos(Eigen::Vector3i(x, y, z), pos);
         if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
           continue;
+
+        if (std::isfinite(md_.body_yaw_))
+        {
+          // Use the radial approach from the robot for this visualization cell.
+          const Eigen::Vector3d delta = pos - md_.sliding_map_frame_pos_;
+          const double yaw = std::atan2(delta.y(), delta.x());
+          const double scale = inflationRadiusScale(yaw);
+          if (scale < 1.0 && getCylinderOccupancy(pos, scale) != 1)
+            continue;
+        }
 
         pt.x = pos(0);
         pt.y = pos(1);
