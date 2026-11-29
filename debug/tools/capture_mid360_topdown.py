@@ -1172,6 +1172,79 @@ def height_colours(height_fraction):
     )
 
 
+def green_points_raster(x, y, ground_mask, range_m, projection_resolution, source_labels=None):
+    """Color the observed cells by height, return count and optional sensor source."""
+    cells = max(1, int(round(2.0 * range_m / projection_resolution)))
+    ix = np.floor((x + range_m) / projection_resolution).astype(np.int32)
+    iy = np.floor((y + range_m) / projection_resolution).astype(np.int32)
+    valid = (ix >= 0) & (ix < cells) & (iy >= 0) & (iy < cells)
+    ids = (iy[valid] * cells + ix[valid]).astype(np.int64)
+    ground_valid = ground_mask[valid]
+    obstacle_valid = ~ground_valid
+    if source_labels is None:
+        primary_obstacle_counts = np.bincount(
+            ids[obstacle_valid], minlength=cells * cells
+        )
+        secondary_obstacle_counts = np.zeros_like(primary_obstacle_counts)
+        primary_ground_counts = np.bincount(
+            ids[ground_valid], minlength=cells * cells
+        )
+        secondary_ground_counts = np.zeros_like(primary_ground_counts)
+    else:
+        primary_mask = source_labels[valid] == 0
+        secondary_mask = source_labels[valid] == 1
+        primary_obstacle_counts = np.bincount(
+            ids[obstacle_valid & primary_mask], minlength=cells * cells
+        )
+        secondary_obstacle_counts = np.bincount(
+            ids[obstacle_valid & secondary_mask], minlength=cells * cells
+        )
+        primary_ground_counts = np.bincount(
+            ids[ground_valid & primary_mask], minlength=cells * cells
+        )
+        secondary_ground_counts = np.bincount(
+            ids[ground_valid & secondary_mask], minlength=cells * cells
+        )
+    ground_counts = (
+        primary_ground_counts + secondary_ground_counts
+    ).reshape(cells, cells)
+    primary_counts = primary_obstacle_counts.reshape(cells, cells)
+    secondary_counts = secondary_obstacle_counts.reshape(cells, cells)
+
+    # Preserve the raw scan texture. Nearby returns accumulate into brighter
+    # pixels while single returns remain visible. Ground returns from both
+    # sensors collapse into a neutral gray layer; obstacles keep their colors.
+    ground_strength = np.clip(
+        np.log1p(ground_counts) / math.log(12.0), 0.0, 1.0
+    )
+    primary_strength = np.clip(np.log1p(primary_counts) / math.log(8.0), 0.0, 1.0)
+    secondary_strength = np.clip(
+        np.log1p(secondary_counts) / math.log(8.0), 0.0, 1.0
+    )
+    raster = np.zeros((cells, cells, 3), dtype=np.float32)
+    # Keep floor returns unmistakably neutral gray, including fused L1 returns.
+    ground_level = 128 + 56 * ground_strength
+    raster[..., 0] = ground_level * (ground_counts > 0)
+    raster[..., 1] = ground_level * (ground_counts > 0)
+    raster[..., 2] = ground_level * (ground_counts > 0)
+    raster[..., 0] = (
+        raster[..., 0]
+        + 30 * (primary_counts > 0) + 85 * primary_strength
+        + 28 * (secondary_counts > 0) + 45 * secondary_strength
+    )
+    raster[..., 1] = (
+        raster[..., 1]
+        + 145 * (primary_counts > 0) + 110 * primary_strength
+        + 135 * (secondary_counts > 0) + 70 * secondary_strength
+    )
+    raster[..., 2] = (
+        raster[..., 2]
+        + 18 * (primary_counts > 0) + 35 * primary_strength
+        + 170 * (secondary_counts > 0) + 75 * secondary_strength
+    )
+    return np.clip(raster, 0, 255).astype(np.uint8)
+
+
 def render_green_points_topdown(
     points,
     frame_times,
@@ -1241,76 +1314,7 @@ def render_green_points_topdown(
     if source_labels is not None:
         source_labels = source_labels_in_range[height_mask]
     ground_mask = relative_z < OBSTACLE_MIN_HEIGHT_M
-
-    cells = max(1, int(round(2.0 * range_m / projection_resolution)))
-    ix = np.floor((x + range_m) / projection_resolution).astype(np.int32)
-    iy = np.floor((y + range_m) / projection_resolution).astype(np.int32)
-    valid = (ix >= 0) & (ix < cells) & (iy >= 0) & (iy < cells)
-    ids = (iy[valid] * cells + ix[valid]).astype(np.int64)
-    ground_valid = ground_mask[valid]
-    obstacle_valid = ~ground_valid
-    if source_labels is None:
-        primary_obstacle_counts = np.bincount(
-            ids[obstacle_valid], minlength=cells * cells
-        )
-        secondary_obstacle_counts = np.zeros_like(primary_obstacle_counts)
-        primary_ground_counts = np.bincount(
-            ids[ground_valid], minlength=cells * cells
-        )
-        secondary_ground_counts = np.zeros_like(primary_ground_counts)
-    else:
-        primary_mask = source_labels[valid] == 0
-        secondary_mask = source_labels[valid] == 1
-        primary_obstacle_counts = np.bincount(
-            ids[obstacle_valid & primary_mask], minlength=cells * cells
-        )
-        secondary_obstacle_counts = np.bincount(
-            ids[obstacle_valid & secondary_mask], minlength=cells * cells
-        )
-        primary_ground_counts = np.bincount(
-            ids[ground_valid & primary_mask], minlength=cells * cells
-        )
-        secondary_ground_counts = np.bincount(
-            ids[ground_valid & secondary_mask], minlength=cells * cells
-        )
-    ground_counts = (
-        primary_ground_counts + secondary_ground_counts
-    ).reshape(cells, cells)
-    primary_counts = primary_obstacle_counts.reshape(cells, cells)
-    secondary_counts = secondary_obstacle_counts.reshape(cells, cells)
-
-    # Preserve the raw scan texture. Nearby returns accumulate into brighter
-    # pixels while single returns remain visible. Ground returns from both
-    # sensors collapse into a neutral gray layer; obstacles keep their colors.
-    ground_strength = np.clip(
-        np.log1p(ground_counts) / math.log(12.0), 0.0, 1.0
-    )
-    primary_strength = np.clip(np.log1p(primary_counts) / math.log(8.0), 0.0, 1.0)
-    secondary_strength = np.clip(
-        np.log1p(secondary_counts) / math.log(8.0), 0.0, 1.0
-    )
-    raster = np.zeros((cells, cells, 3), dtype=np.float32)
-    # Keep floor returns unmistakably neutral gray, including fused L1 returns.
-    ground_level = 128 + 56 * ground_strength
-    raster[..., 0] = ground_level * (ground_counts > 0)
-    raster[..., 1] = ground_level * (ground_counts > 0)
-    raster[..., 2] = ground_level * (ground_counts > 0)
-    raster[..., 0] = (
-        raster[..., 0]
-        + 30 * (primary_counts > 0) + 85 * primary_strength
-        + 28 * (secondary_counts > 0) + 45 * secondary_strength
-    )
-    raster[..., 1] = (
-        raster[..., 1]
-        + 145 * (primary_counts > 0) + 110 * primary_strength
-        + 135 * (secondary_counts > 0) + 70 * secondary_strength
-    )
-    raster[..., 2] = (
-        raster[..., 2]
-        + 18 * (primary_counts > 0) + 35 * primary_strength
-        + 170 * (secondary_counts > 0) + 75 * secondary_strength
-    )
-    raster = np.clip(raster, 0, 255).astype(np.uint8)
+    raster = green_points_raster(x, y, ground_mask, range_m, projection_resolution, source_labels)
 
     plot = Image.fromarray(np.flipud(raster), mode="RGB")
 
@@ -1662,8 +1666,9 @@ def render_green_points_topdown(
             geometry["l1_base_correction_yaw_deg"],
         ),
     )
-    output.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output, pnginfo=metadata)
+    if isinstance(output, Path):
+        output.parent.mkdir(parents=True, exist_ok=True)
+    image.save(output, format="PNG", pnginfo=metadata)
     return {
         "output": str(output),
         "style": "green_points",

@@ -68,7 +68,7 @@ def _message_text(body):
 
 
 class StreamValueParser:
-    """Parse one floor point, top-down request, or signed in-place turn."""
+    """Parse compact navigation values from a streamed VLM response."""
 
     def __init__(self):
         self.text = ""
@@ -91,10 +91,11 @@ class StreamValueParser:
             "",
             self.text,
         ).strip()
+        routing_text = re.sub(r"(?im)^\s*reason\s*[:=].*$", "", cleaned).strip()
         control_match = re.fullmatch(
             r"(?:(?:view|context)\s*[:=]\s*)?"
             r"(topdown|map)\s*[.!]?",
-            cleaned,
+            routing_text,
             re.IGNORECASE,
         )
         if control_match is not None:
@@ -104,6 +105,55 @@ class StreamValueParser:
             }
 
         number = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+        result = {}
+        if re.search(r"(?im)^\s*blocked\s*[:=]\s*1\s*[.!]?\s*$", self.text):
+            result["blocked"] = 1
+        inspect_match = re.search(
+            r"(?im)^\s*inspect(?:_360|_junction)?\s*[:=]\s*"
+            r"(360|full|circle)\s*[.!]?",
+            self.text,
+        )
+        if inspect_match is not None:
+            result["inspect"] = 360
+        target_match = re.search(
+            r"(?im)^\s*(?:target|target_found)\s*[:=]\s*([01])"
+            r"\s*[.!]?",
+            self.text,
+        )
+        if target_match is not None:
+            result["target_found"] = int(target_match.group(1))
+        junction_match = re.search(
+            r"(?im)^\s*junction\s*[:=]\s*([01])\s*[.!]?",
+            self.text,
+        )
+        if junction_match is not None:
+            result["junction"] = int(junction_match.group(1))
+        dead_end_match = re.search(
+            r"(?im)^\s*dead_end\s*[:=]\s*([01])\s*[.!]?",
+            self.text,
+        )
+        if dead_end_match is not None:
+            result["dead_end"] = int(dead_end_match.group(1))
+        branch_match = re.search(
+            r"(?im)^\s*branch\s*[:=]\s*(" + number + r")\s*"
+            r"(?:deg|degrees?)?\s*[.!]?",
+            self.text,
+        )
+        if branch_match is not None:
+            branch_end = branch_match.end(1)
+            if not final and (
+                branch_end == len(self.text)
+                or not self.text[branch_end].isspace()
+            ):
+                return result
+            result["branch"] = float(branch_match.group(1))
+        reason_match = re.search(
+            r"(?im)^\s*reason\s*[:=]\s*(.+?)\s*$",
+            self.text,
+        )
+        if reason_match is not None:
+            result["reason"] = reason_match.group(1).strip()
+
         point_match = re.search(
             r"(?im)^\s*(?:point|map_point)\s*[:=]\s*"
             r"(" + number + r")[ \t]+(" + number + r")",
@@ -118,12 +168,13 @@ class StreamValueParser:
                     or not self.text[point_end].isspace()
                 )
             ):
-                return {}
-            return {
+                return result
+            result.update({
                 "walkable": True,
                 "map_x": float(point_match.group(1)),
                 "map_y": float(point_match.group(2)),
-            }
+            })
+            return result
         turn_match = re.search(
             r"(?im)(?:^|[ \t])(?:turn|turn_deg)\s*[:=]\s*"
             r"(" + number + r")\s*(?:deg|degrees?)?",
@@ -132,20 +183,34 @@ class StreamValueParser:
         if turn_match is not None:
             turn_end = turn_match.end()
             if not final and turn_end == len(self.text):
-                return {}
-            return {"turn_deg": float(turn_match.group(1))}
-        return {}
+                return result
+            result["turn_deg"] = float(turn_match.group(1))
+        return result
 
 
 def parse_decision_values(text):
     result = StreamValueParser().feed(text, final=True)
     if result.get("navigation_view") == "topdown":
         return result
+    if result.get("blocked"):
+        return result
+    if result.get("inspect") == 360:
+        return result
+    if result.get("target_found") == 1:
+        return result
+    if "junction" in result and (
+        result.get("dead_end") is not None
+        or result.get("branch") is not None
+    ):
+        return result
     if result.get("map_x") is not None and result.get("map_y") is not None:
         return result
     if result.get("turn_deg") is not None:
         return result
-    raise RuntimeError("VLM decision is missing a point, turn, or topdown request")
+    raise RuntimeError(
+        "VLM decision is missing a point, turn, topdown, inspection, "
+        "junction, or target value"
+    )
 
 
 def build_chat_messages(

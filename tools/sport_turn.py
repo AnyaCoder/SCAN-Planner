@@ -3,6 +3,9 @@
 
 import argparse
 import math
+import os
+import select
+import sys
 import threading
 import time
 
@@ -48,6 +51,8 @@ def parse_args():
         action="store_true",
         help="Actually send motion commands; otherwise print the plan.",
     )
+    parser.add_argument("--watch-stdin", action="store_true",
+                        help="Require a live command stream from the launcher.")
     return parser.parse_args()
 
 
@@ -169,9 +174,20 @@ def execute(args, signed_rate, angle_deg, duration, rate_hz):
     peak_yaw_speed = 0.0
     next_status = time.monotonic()
     started = time.monotonic()
+    last_heartbeat = started
+    interrupted = False
     try:
         while True:
             elapsed = time.monotonic() - started
+            if args.watch_stdin:
+                if select.select([sys.stdin], [], [], 0)[0]:
+                    if not os.read(sys.stdin.fileno(), 4096):
+                        interrupted = True
+                        break
+                    last_heartbeat = time.monotonic()
+                if time.monotonic() - last_heartbeat > 1.5:
+                    interrupted = True
+                    break
             if target_rad is not None:
                 yaw, yaw_speed, _, _ = reader.latest()
                 traveled = abs(yaw - initial_yaw)
@@ -197,6 +213,7 @@ def execute(args, signed_rate, angle_deg, duration, rate_hz):
             time.sleep(max(0.0, period - (time.monotonic() - now)))
     except KeyboardInterrupt:
         print("interrupted; stopping robot", flush=True)
+        interrupted = True
     finally:
         stop_result = stop_robot(client)
 
@@ -218,6 +235,12 @@ def execute(args, signed_rate, angle_deg, duration, rate_hz):
         ),
         flush=True,
     )
+    if stop_result != 0:
+        raise RuntimeError("Sport StopMove failed with code %d" % stop_result)
+    if interrupted:
+        raise RuntimeError("Turn cancelled by launcher or connection loss")
+    if angle_deg is not None and math.copysign(1.0, signed_rate) * math.degrees(traveled) < angle_deg - min(2.0, angle_deg * 0.1):
+        raise RuntimeError("Robot did not reach the requested turn angle")
     if abs(math.degrees(traveled)) < 0.5:
         raise RuntimeError("robot yaw did not change; Sport Move was not executed")
 

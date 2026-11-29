@@ -83,7 +83,10 @@ install(FILES launch/default.rviz launch/default_real.rviz
   DESTINATION share/${PROJECT_NAME}/rviz OPTIONAL)
 install(PROGRAMS
   scripts/clicked_waypoint_recorder.py
+  scripts/mission_manager.py
+  scripts/mission_state.py
   scripts/vlm_common.py
+  scripts/vlm_ground_projection.py
   scripts/vlm_pixel_shadow.py
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)
 

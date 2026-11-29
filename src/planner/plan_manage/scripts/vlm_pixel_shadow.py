@@ -2,13 +2,17 @@
 """Ask a VLM for one floor pixel and visualize its metric ground projection."""
 
 import argparse
+import io
 import json
 import math
 import os
 import re
 import subprocess
+import sys
+import tempfile
 import threading
 import time
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +20,7 @@ import cv2
 import numpy as np
 import rclpy
 from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Odometry
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import (
@@ -38,14 +43,23 @@ from vlm_common import (
     load_dotenv,
     query_json,
 )
+from vlm_ground_projection import (
+    estimate_lidar_ray_depth,
+    ground_intersection as intersect_ground,
+    ground_plane,
+    lidar_target_for_ray as refine_lidar_target,
+)
 
 
 LOCAL_WS = Path(__file__).resolve().parents[4]
 CAMERA_ROUTER_SYSTEM_PROMPT = """The image is the dog's front fisheye camera.
 
-If the next walkable floor point is clear, choose it near the centre of the
-visible passage, about 0.6 to 4 m away. Do not choose furniture, walls, people, or
-the horizon.
+If the next walkable floor point is clear, choose the farthest clearly visible
+safe point near the centre of the passage, about 0.6 to 4 m away. Do not creep
+to a near point when a farther safe floor point is clear. Do not choose
+furniture, walls, people, or the horizon. When possible, keep the point more
+than 30 cm away from walls, doors, and furniture; if uncertain, choose the
+middle of the free floor.
 
 If the dog is very close to a wall, glass, door, furniture, or the horizon and
 no floor is visible, return topdown. Do not put a point on a wall or reflection.
@@ -57,12 +71,73 @@ or
 topdown"""
 CAMERA_USER_PROMPT = "Choose the next walkable floor point for the dog."
 
-TOPDOWN_LOCALIZATION_SYSTEM_PROMPT = """Top-down map. Orange arrow = dog.
-Gray = floor. Black = unknown and not walkable. Green/cyan = obstacle.
-The current heading is blocked; never output 0. Choose the connected gray
-passage with the smallest turn from the arrow. A side passage beats turning
-180. Positive = left, negative = right. Output only:
-turn: N"""
+MISSION_HISTORY_PROMPT = """You navigate the Go2 for one long-horizon task.
+
+Task: {instruction}
+
+Assistant history contains actual completed robot stops in chronological order:
+(x, y, z, theta_deg) | reason
+- x/y/z: Go2 world-frame position in meters when the robot was fully stopped.
+- theta_deg: robot heading relative to the task start, normalized to
+  [-180, 180]; 0 is the initial heading, positive is left/CCW, negative is
+  right/CW.
+- A repeated x/y with a different theta is an in-place turn.
+- Connecting the entries is the ground-truth traveled route.
+- reason is one short sentence explaining why the action was taken.
+- History contains only actual stops, never planned or rejected targets.
+"""
+
+MISSION_CAMERA_SYSTEM_PROMPT = """{history}
+
+Input images are separate and ordered:
+1. Current Go2 front camera.
+2. Current local top-down map, with the robot facing up.
+
+Choose point coordinates only from the camera. Prefer a farther visible
+walkable point in the center of an unvisited passage. Avoid following the
+recorded route back unless no alternative is visible. You do not decide
+collision safety.
+
+If the requested target is clearly visible in the camera, output target: 1.
+If the camera and top-down view suggest a fork or dead end, request a full
+in-place inspection with inspect: 360.
+If no floor is visible, output topdown.
+Otherwise output point: x y.
+Always add one short reason: line.
+"""
+
+MISSION_INSPECTION_SYSTEM_PROMPT = """{history}
+
+Images 1-8 are front-camera frames captured in order during one counter-
+clockwise 360-degree turn. The last image is a fused top-down map with the
+robot at its center facing up. Gray is floor, green/cyan is obstacle, and
+blue is the recorded route.
+
+Decide whether this is a junction or dead end. A normal corridor is neither.
+For a junction, choose one connected gray branch other than the direction
+the robot arrived from, shown by the blue route into its position.
+Follow the branch past the split and mark a point on its centerline.
+Use the last image's grid: x=0 is left, x=1 right, y=0 top, y=1 bottom.
+Avoid failed branches in the junction summary. Their bearings use up=0,
+counterclockwise positive. If only the route back remains, report a dead end.
+
+Output exactly these values:
+junction: 0 or 1
+dead_end: 0 or 1
+point: x y (only when junction is 1)
+reason: one short sentence
+"""
+
+TOPDOWN_LOCALIZATION_SYSTEM_PROMPT = """The robot is at the center of this
+top-down map and faces up. Gray returns show floor, green/cyan shows obstacles,
+black is unobserved, and blue shows the previous route. A magenta cross,
+when present, marks the passage selected on the previous observation.
+Prefer the same passage if the current map still shows that it connects.
+Find a connected passage. Follow it into the opening and mark a point on its
+centerline, away from the robot and the walls. Use the normalized image grid:
+x=0 at left, x=1 at right, y=0 at top, y=1 at bottom.
+Return point: x y and one short reason: line.
+If no passage is visible, return blocked: 1 and one short reason: line."""
 
 _NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
 VISIBLE_DECISION_RE = re.compile(
@@ -73,6 +148,14 @@ VISIBLE_DECISION_RE = re.compile(
     + _NUMBER
     + r")"
     r"|(?:(?:turn|turn_deg)\s*[:=]\s*"
+    + _NUMBER
+    + r"(?:\s*(?:deg|degrees?))?)"
+    r"|(?:inspect(?:_360|_junction)?\s*[:=]\s*(?:360|full|circle))"
+    r"|(?:(?:target|target_found)\s*[:=]\s*[01])"
+    r"|(?:junction\s*[:=]\s*[01])"
+    r"|(?:dead_end\s*[:=]\s*[01])"
+    r"|(?:blocked\s*[:=]\s*1)"
+    r"|(?:branch\s*[:=]\s*"
     + _NUMBER
     + r"(?:\s*(?:deg|degrees?))?)"
     r"|(?:(?:view|context)\s*[:=]\s*)?(?:topdown|map)"
@@ -153,7 +236,7 @@ def quaternion_matrix(quaternion):
 
 
 def annotate_query_image(image):
-    """Draw the normalized coordinate grid used for camera floor selection."""
+    """Draw a normalized coordinate grid for visual point selection."""
     annotated = image.copy()
     height, width = annotated.shape[:2]
     for index in range(1, 10):
@@ -184,31 +267,6 @@ def annotate_query_image(image):
             1,
             cv2.LINE_AA,
         )
-    return annotated
-
-
-def neutral_floor_mask(image):
-    """Match the neutral-gray floor color used by the top-down renderer."""
-    pixels = image.astype(np.int16)
-    spread = pixels.max(axis=2) - pixels.min(axis=2)
-    brightness = pixels.mean(axis=2)
-    return (
-        (spread <= 6)
-        & (brightness >= 110.0)
-        & (brightness <= 220.0)
-    )
-
-
-def annotate_topdown_query(image, range_m=5.0):
-    """Emphasize floor returns and clear the robot footprint."""
-    annotated = image.copy()
-    floor = neutral_floor_mask(annotated)
-    width = image.shape[1]
-    center = width // 2
-    keep_clear = max(4, int(round(1.50 * width / (2.0 * range_m))))
-    cv2.circle(annotated, (center, center), keep_clear, (45, 45, 130), 3)
-    cv2.circle(floor.view(np.uint8), (center, center), keep_clear, 0, -1)
-    annotated[floor] = [190, 190, 190]
     return annotated
 
 
@@ -257,85 +315,6 @@ def world_xyz_to_topdown_pixel(world_xyz, image_size, metadata):
     )
 
 
-def topdown_pixel_to_world(x_norm, y_norm, metadata):
-    """Convert one normalized top-down pixel to a world-floor point."""
-    map_range = float(metadata.get("range_m", 0.0))
-    if map_range <= 0.0:
-        raise RuntimeError("top-down map has no metric range")
-    if not (0.0 <= float(x_norm) <= 1.0 and 0.0 <= float(y_norm) <= 1.0):
-        raise RuntimeError("VLM top-down point is outside the map")
-
-    if metadata.get("map_orientation", "current_heading") == "world_fixed":
-        origin = metadata.get("map_origin_world_xyz_m")
-        if origin is None:
-            raise RuntimeError("top-down map has no world origin")
-        world_x = float(origin[0]) + (float(x_norm) - 0.5) * 2.0 * map_range
-        world_y = float(origin[1]) - (float(y_norm) - 0.5) * 2.0 * map_range
-    else:
-        pose = metadata.get("robot_pose") or {}
-        if not all(key in pose for key in ("x", "y", "yaw_rad")):
-            raise RuntimeError("top-down map has no robot pose")
-        origin = metadata.get("map_origin_base_xy_m", [0.0, 0.0])
-        local_x = (
-            float(origin[0])
-            + (float(x_norm) - 0.5) * 2.0 * map_range
-        )
-        local_y = (
-            float(origin[1])
-            - (float(y_norm) - 0.5) * 2.0 * map_range
-        )
-        cosine = math.cos(float(pose["yaw_rad"]))
-        sine = math.sin(float(pose["yaw_rad"]))
-        world_x = (
-            float(pose["x"]) + cosine * local_x - sine * local_y
-        )
-        world_y = (
-            float(pose["y"]) + sine * local_x + cosine * local_y
-        )
-
-    robot_pose = metadata.get("robot_pose") or {}
-    ground_z = metadata.get("ground_z_m")
-    if ground_z is None or "z" not in robot_pose:
-        raise RuntimeError("top-down map has no floor height")
-    return np.asarray(
-        [world_x, world_y, float(robot_pose["z"]) + float(ground_z)],
-        dtype=np.float64,
-    )
-
-
-def snap_to_nearest_gray_floor(image, x_norm, y_norm, metadata):
-    """Move a close VLM pixel onto gray floor while preserving map scale."""
-    if image is None or image.size == 0:
-        return None
-    height, width = image.shape[:2]
-    u = int(round(float(x_norm) * (width - 1)))
-    v = int(round(float(y_norm) * (height - 1)))
-    map_range = max(0.1, float(metadata.get("range_m", 5.0)))
-    radius = max(4, int(round(0.21 * width / (2.0 * map_range))))
-    left, right = max(0, u - radius), min(width, u + radius + 1)
-    top, bottom = max(0, v - radius), min(height, v + radius + 1)
-    patch = image[top:bottom, left:right]
-    rows, columns = np.nonzero(
-        neutral_floor_mask(patch)
-    )
-    if rows.size == 0:
-        return None
-    distances = np.hypot(
-        rows + top - v,
-        columns + left - u,
-    )
-    index = int(np.argmin(distances))
-    snapped_u = int(columns[index] + left)
-    snapped_v = int(rows[index] + top)
-    return {
-        "x": round(snapped_u / max(1, width - 1), 6),
-        "y": round(snapped_v / max(1, height - 1), 6),
-        "offset_m": round(
-            float(distances[index]) * 2.0 * map_range / max(1, width), 4
-        ),
-    }
-
-
 def overlay_decision_history(image, metadata, world_points):
     """Draw selected VLM world points and their decision-order trajectory."""
     annotated = image.copy()
@@ -367,6 +346,47 @@ def overlay_decision_history(image, metadata, world_points):
     return annotated
 
 
+def heading_up_topdown(image, metadata):
+    """Rotate the metric map around the robot and preserve its full extent."""
+    height, width = image.shape[:2]
+    pose = metadata["robot_pose"]
+    origin = metadata["map_origin_world_xyz_m"]
+    meters_per_pixel = 2.0 * metadata["range_m"] / (width - 1)
+    source_center = (
+        (width - 1) / 2.0 + (pose["x"] - origin[0]) / meters_per_pixel,
+        (height - 1) / 2.0 - (pose["y"] - origin[1]) / meters_per_pixel,
+    )
+    rotation = cv2.getRotationMatrix2D(
+        source_center, 90.0 - math.degrees(pose["yaw_rad"]), 1.0
+    )
+    corners = np.array([[0, 0], [width - 1, 0], [0, height - 1], [width - 1, height - 1]])
+    offsets = (corners - source_center) @ rotation[:, :2].T
+    radius = math.ceil(np.max(np.abs(offsets)))
+    size = max(width, height)
+    scale = (size - 1) / (2.0 * radius)
+    rotation *= scale
+    rotation[:, 2] += (size - 1) / 2.0 - np.asarray(source_center) * scale
+    aligned = cv2.warpAffine(image, rotation, (size, size), flags=cv2.INTER_NEAREST)
+    return aligned, radius * meters_per_pixel
+
+
+def passage_heading(decision, metadata, view_range):
+    """Read a heading-up image point as a world point and a signed turn."""
+    x = float(decision["map_x"])
+    y = float(decision["map_y"])
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0) or (x == 0.5 and y == 0.5):
+        raise RuntimeError("VLM passage point has no valid bearing")
+    left = (0.5 - x) * 2.0 * view_range
+    forward = (0.5 - y) * 2.0 * view_range
+    pose = metadata["robot_pose"]
+    yaw = pose["yaw_rad"]
+    world_xy = [
+        pose["x"] + forward * math.cos(yaw) - left * math.sin(yaw),
+        pose["y"] + forward * math.sin(yaw) + left * math.cos(yaw),
+    ]
+    return math.degrees(math.atan2(left, forward)), world_xy
+
+
 def normalize_turn_delta_deg(action, value):
     angle = float(value)
     if action == "turn_left":
@@ -390,25 +410,27 @@ def action_from_bearing(bearing_deg):
     return "turn_left" if bearing_deg > 0.0 else "turn_right"
 
 
-def normalize_sport_turn_deg(value):
-    """Normalize a VLM correction to Unitree's signed yaw angle."""
+def normalize_angle_delta(value):
     angle = float(value)
     if not math.isfinite(angle):
-        raise RuntimeError("VLM in-place turn angle is not finite")
-    angle = (angle + 180.0) % 360.0 - 180.0
-    if angle == -180.0 and float(value) > 0.0:
-        angle = 180.0
-    if abs(angle) < 5.0:
-        raise RuntimeError(
-            "VLM in-place turn angle is too small: %.1f deg" % angle
-        )
-    return angle
+        raise RuntimeError("angle delta is not finite")
+    normalized = (angle + 180.0) % 360.0 - 180.0
+    if normalized == -180.0 and angle > 0.0:
+        return 180.0
+    return normalized
 
 
 def result_has_control(result):
     if result is None:
         return False
     if result.get("target_xyz"):
+        return True
+    if result.get("control_mode") in ("inspect_360", "target_candidate"):
+        return True
+    if (
+        result.get("control_mode") == "junction_branch"
+        and result.get("turn_delta_deg") is not None
+    ):
         return True
     return (
         result.get("control_mode") == "sport_turn"
@@ -435,9 +457,17 @@ class VlmPixelShadow(Node):
         self.latest_image_header = None
         self.latest_camera_info = None
         self.latest_cloud = None
-        self.latest_cloud_header = None
+        self.cloud_history = deque(maxlen=args.cloud_history_frames)
+        self.cloud_snapshot_cache_key = None
+        self.cloud_snapshot_cache = None
         self.busy = False
         self.turn_in_progress = False
+        self.last_passage_xy = None
+        self.turn_cancel = threading.Event()
+        self.turn_check_ready = threading.Event()
+        self.turn_check_lock = threading.Lock()
+        self.turn_check_id = ""
+        self.turn_check_response = None
         self.last_query_at = 0.0
         self.locked_result = None
         self.goal_published = False
@@ -445,6 +475,16 @@ class VlmPixelShadow(Node):
         self.active_cancel_event = None
         self.chat_history = []
         self.decision_history_world = []
+        self.mission_context = {}
+        self.mission_query_requested = False
+        self.mission_request_mode = "navigation"
+        self.force_inspect_next = False
+        self.inspection_collecting = False
+        self.inspection_frames = []
+        self.inspection_clouds = deque(maxlen=300)
+        self.inspection_yaw = None
+        self.inspection_travel_deg = 0.0
+        self.latest_odom_pose = None
         self.next_request_reason = "initial navigation request"
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -480,6 +520,15 @@ class VlmPixelShadow(Node):
             self.cloud_callback,
             qos_profile_sensor_data,
         )
+        self.create_subscription(
+            Odometry, "/LIO/odom_vehicle", self.odom_callback, qos_profile_sensor_data
+        )
+        self.create_subscription(
+            String,
+            args.mission_context_topic,
+            self.mission_context_callback,
+            status_qos,
+        )
         self.marker_pub = self.create_publisher(
             MarkerArray, args.marker_topic, marker_qos
         )
@@ -488,6 +537,12 @@ class VlmPixelShadow(Node):
         )
         self.status_pub = self.create_publisher(
             String, args.status_topic, status_qos
+        )
+        self.navigation_command_pub = self.create_publisher(
+            String, "/planning/navigation_command", 10
+        )
+        self.turn_check_sub = self.create_subscription(
+            String, "/planning/turn_check_result", self.turn_check_callback, status_qos
         )
         stream_qos = QoSProfile(
             depth=500,
@@ -507,10 +562,14 @@ class VlmPixelShadow(Node):
         )
         self.last_topdown_mtime_ns = None
         self.goal_pub = None
+        self.mission_goal_pub = None
         self.approval_sub = None
         if args.drive:
             self.goal_pub = self.create_publisher(
                 PoseStamped, args.goal_topic, 10
+            )
+            self.mission_goal_pub = self.create_publisher(
+                PoseStamped, "/planning/mission_goal", 10
             )
             self.approval_sub = self.create_subscription(
                 String,
@@ -536,6 +595,12 @@ class VlmPixelShadow(Node):
             self.latest_image_header = message.header
             locked_result = self.locked_result
             camera_info = self.latest_camera_info
+            if (
+                self.inspection_collecting
+                and len(self.inspection_frames) < 8
+                and self.inspection_travel_deg >= 45.0 * len(self.inspection_frames)
+            ):
+                self.inspection_frames.append(image.copy())
         if (
             locked_result is not None
             and camera_info is not None
@@ -571,18 +636,288 @@ class VlmPixelShadow(Node):
         with self.lock:
             self.latest_camera_info = message
 
+    def mission_context_callback(self, message):
+        try:
+            context = json.loads(message.data)
+        except (TypeError, json.JSONDecodeError):
+            return
+        if not isinstance(context, dict):
+            return
+        with self.lock:
+            previous_id = self.mission_context.get("mission_id")
+            self.mission_context = context
+            if context.get("mission_id") != previous_id:
+                self.last_passage_xy = None
+                self.inspection_frames = []
+                self.inspection_clouds.clear()
+                self.inspection_collecting = False
+                self.force_inspect_next = False
+                self.mission_request_mode = "navigation"
+            if context.get("instruction") and context.get("phase") in (
+                "TARGET_FOUND",
+                "EXPLORATION_EXHAUSTED",
+                "ABORTED",
+                "IDLE",
+                "STOPPING",
+            ):
+                self.mission_query_requested = False
+                self.inspection_frames.clear()
+                self.inspection_clouds.clear()
+                self.locked_result = None
+                self.query_generation += 1
+                if self.active_cancel_event is not None:
+                    self.active_cancel_event.cancel()
+            elif context.get("request"):
+                request = context["request"]
+                self.mission_request_mode = (
+                    "inspection_decision" if request == "decide" else "navigation"
+                )
+                self.force_inspect_next = request == "inspect"
+                self.last_query_at = 0.0
+                self.locked_result = None
+                self.goal_published = False
+                self.query_generation += 1
+                if self.active_cancel_event is not None:
+                    self.active_cancel_event.cancel()
+                self.mission_query_requested = True
+
+    def odom_callback(self, message):
+        pose = message.pose.pose
+        rotation = quaternion_matrix(pose.orientation)
+        yaw = math.degrees(math.atan2(rotation[1, 0], rotation[0, 0]))
+        position = np.array([pose.position.x, pose.position.y, pose.position.z])
+        with self.lock:
+            self.latest_odom_pose = (position, rotation, yaw)
+            if self.inspection_collecting:
+                if self.inspection_yaw is not None:
+                    self.inspection_travel_deg += normalize_angle_delta(
+                        yaw - self.inspection_yaw
+                    )
+                self.inspection_yaw = yaw
+
     def cloud_callback(self, message):
+        received = time.monotonic()
         with self.lock:
             self.latest_cloud = message
-            self.latest_cloud_header = message.header
+            frame = (message, message.header, received)
+            self.cloud_history.append(frame)
+            if self.inspection_collecting:
+                self.inspection_clouds.append(frame)
+
+    def lidar_cloud_snapshot(self, query_time, inspection_history=None):
+        """Freeze a local dual-LiDAR history for one camera decision."""
+        stamp_key = int(query_time.nanoseconds)
+        with self.lock:
+            if (
+                inspection_history is None
+                and self.cloud_snapshot_cache_key == stamp_key
+                and self.cloud_snapshot_cache is not None
+            ):
+                return self.cloud_snapshot_cache
+            history = (
+                list(self.cloud_history)
+                if inspection_history is None
+                else inspection_history
+            )
+
+        if not history:
+            raise RuntimeError("no LiDAR cloud history is available")
+        robot_transform, distance_tf_latest = self.lookup_transform(
+            self.args.distance_frame, query_time
+        )
+        robot_origin = np.asarray(
+            [
+                robot_transform.transform.translation.x,
+                robot_transform.transform.translation.y,
+                robot_transform.transform.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        now = time.monotonic()
+        local_radius = self.args.max_target_distance + 5.0
+        chunks = []
+        frame_count = 0
+        latest_cloud_points = 0
+        latest_cloud_age = None
+        oldest_received = None
+        newest_received = None
+        for message, header, received in history:
+            if (inspection_history is None
+                    and now - received > self.args.cloud_history_seconds):
+                continue
+            try:
+                points = np.asarray(
+                    list(
+                        point_cloud2.read_points(
+                            message,
+                            field_names=("x", "y", "z"),
+                            skip_nans=True,
+                        )
+                    ),
+                    dtype=np.float64,
+                )
+            except Exception:
+                continue
+            if points.ndim != 2 or points.shape[0] == 0:
+                continue
+            if header.frame_id == self.args.frame_id:
+                points_world = points
+            else:
+                try:
+                    transform = self.tf_buffer.lookup_transform(
+                        self.args.frame_id,
+                        header.frame_id,
+                        Time.from_msg(header.stamp),
+                        timeout=Duration(seconds=0.1),
+                    )
+                except (TransformException, ValueError):
+                    continue
+                rotation = quaternion_matrix(transform.transform.rotation)
+                translation = np.asarray(
+                    [
+                        transform.transform.translation.x,
+                        transform.transform.translation.y,
+                        transform.transform.translation.z,
+                    ],
+                    dtype=np.float64,
+                )
+                points_world = points @ rotation.T + translation
+            local = (
+                np.hypot(
+                    points_world[:, 0] - robot_origin[0],
+                    points_world[:, 1] - robot_origin[1],
+                )
+                <= local_radius
+            )
+            points_world = points_world[local]
+            if points_world.size == 0:
+                continue
+            chunks.append(points_world)
+            frame_count += 1
+            latest_cloud_points = int(points.shape[0])
+            try:
+                age = max(
+                    0.0,
+                    query_time.nanoseconds * 1e-9
+                    - Time.from_msg(header.stamp).nanoseconds * 1e-9,
+                )
+                latest_cloud_age = round(age, 3)
+            except Exception:
+                latest_cloud_age = None
+            oldest_received = (
+                received
+                if oldest_received is None
+                else min(oldest_received, received)
+            )
+            newest_received = (
+                received
+                if newest_received is None
+                else max(newest_received, received)
+            )
+        if not chunks:
+            raise RuntimeError("local LiDAR cloud history is empty")
+        points_world = np.concatenate(chunks, axis=0)
+        snapshot = {
+            "points_world": points_world,
+            "robot_origin": robot_origin,
+            "history_frames": frame_count,
+            "cloud_points": int(len(points_world)),
+            "latest_cloud_points": latest_cloud_points,
+            "cloud_age_s": latest_cloud_age,
+            "history_span_s": round(
+                max(0.0, newest_received - oldest_received), 3
+            ),
+            "cloud_history_exact_tf": True,
+            "distance_tf_latest": distance_tf_latest,
+        }
+        if inspection_history is None:
+            with self.lock:
+                self.cloud_snapshot_cache_key = stamp_key
+                self.cloud_snapshot_cache = snapshot
+        return snapshot
 
     def decision_history_snapshot(self):
         with self.lock:
+            mission = dict(self.mission_context)
+            stops = mission.get("stops") or []
+            if stops:
+                points = []
+                for record in stops:
+                    pose = record.get("pose") or []
+                    if len(pose) >= 3:
+                        points.append(
+                            [float(pose[0]), float(pose[1]), float(pose[2])]
+                        )
+                return points
             return [list(point) for point in self.decision_history_world]
 
     def chat_history_snapshot(self):
         with self.lock:
+            mission = dict(self.mission_context)
+            stops = mission.get("stops") or []
+            if mission.get("instruction") and stops:
+                history = []
+                for record in stops:
+                    pose = record.get("pose") or []
+                    if len(pose) < 4:
+                        continue
+                    content = "(%.2f, %.2f, %.2f, %.1f) | %s" % (
+                        float(pose[0]),
+                        float(pose[1]),
+                        float(pose[2]),
+                        float(pose[3]),
+                        str(record.get("reason", "完成导航动作。")),
+                    )
+                    history.extend(
+                        [
+                            {
+                                "role": "user",
+                                "content": "记录完成的停靠点。",
+                            },
+                            {"role": "assistant", "content": content},
+                        ]
+                    )
+                return history
             return [dict(message) for message in self.chat_history]
+
+    def mission_context_snapshot(self):
+        with self.lock:
+            return dict(self.mission_context)
+
+    def mission_history_prompt(self):
+        context = self.mission_context_snapshot()
+        instruction = str(context.get("instruction", "")).strip()
+        if not instruction:
+            return ""
+        return MISSION_HISTORY_PROMPT.format(instruction=instruction)
+
+    def mission_camera_prompt(self):
+        history = self.mission_history_prompt()
+        if not history:
+            return ""
+        context = self.mission_context_snapshot()
+        lines = [
+            "Choose the next navigation action for this task.",
+            "Use camera pixels only; the top-down image is context.",
+            "Do not choose a point already on the recorded route.",
+        ]
+        junction = context.get("current_junction") or {}
+        summary = str(junction.get("summary", "")).strip()
+        if summary:
+            lines.append("Current junction: %s" % summary)
+        with self.lock:
+            has_passage = self.last_passage_xy is not None
+        if has_passage:
+            lines.append(
+                "The magenta cross on the top-down map is the passage just selected. "
+                "If it is visible from the camera now, choose a floor point leading into it."
+            )
+        if context.get("rejected_turn") is not None:
+            lines.append(
+                "A turn was blocked. Prefer a nearby clearly visible floor point "
+                "(roughly 0.6-2 meters). If no such point is visible, output topdown."
+            )
+        return "\n".join(lines)
 
     def current_navigation_metadata(self):
         path = Path(self.args.navigation_metadata_path)
@@ -591,15 +926,12 @@ class VlmPixelShadow(Node):
         except (OSError, json.JSONDecodeError):
             return {}
 
-    def decorate_topdown_history(self, image):
-        metadata = self.current_navigation_metadata()
-        return overlay_decision_history(
-            image, metadata, self.decision_history_snapshot()
-        )
-
     def record_approved_decision(
         self, result, request_reason, navigation_metadata
     ):
+        if self.mission_context_snapshot().get("instruction"):
+            result["mission_history"] = "managed by Mission Manager"
+            return
         if not result.get("walkable"):
             return
         snapshot = navigation_metadata.get("snapshot") or {}
@@ -696,19 +1028,25 @@ class VlmPixelShadow(Node):
         message.data = np.ascontiguousarray(image).tobytes()
         self.topdown_pub.publish(message)
 
-    def publish_topdown_result(self, result, image=None, publish=True):
+    def publish_topdown_result(self, result, image=None, publish=True, metadata=None):
         if image is None:
             image = cv2.imread(
                 str(self.args.topdown_image_path), cv2.IMREAD_COLOR
             )
         if image is None:
             return None
-        image = self.decorate_topdown_history(image)
+        if metadata is None:
+            metadata = self.current_navigation_metadata()
+        image = overlay_decision_history(image, metadata, self.decision_history_snapshot())
+        passage = (result or {}).get("passage_xy")
+        if passage is not None:
+            pixel = world_xyz_to_topdown_pixel(passage, image.shape[1::-1], metadata)
+            if pixel is not None:
+                cv2.drawMarker(image, pixel, (0, 165, 255), cv2.MARKER_CROSS, 22, 2)
         if (
             (result or {}).get("walkable")
-            and (result or {}).get("control_mode") == "sport_turn"
+            and (result or {}).get("control_mode") in ("sport_turn", "junction_branch")
         ):
-            metadata = self.current_navigation_metadata()
             robot_pose = metadata.get("robot_pose") or {}
             center = None
             if "x" in robot_pose and "y" in robot_pose:
@@ -776,6 +1114,12 @@ class VlmPixelShadow(Node):
         with self.lock:
             if self.args.lock_target and self.locked_result is not None:
                 return
+            mission = dict(self.mission_context)
+            if (
+                mission.get("instruction")
+                and not self.mission_query_requested
+            ):
+                return
         now = time.monotonic()
         if now - self.last_query_at < self.args.interval:
             return
@@ -790,15 +1134,18 @@ class VlmPixelShadow(Node):
                 return
             query_generation = self.query_generation
             request_reason = self.next_request_reason
+            request_mode = self.mission_request_mode
             cancel_event = QueryCancellation()
             self.active_cancel_event = cancel_event
             self.busy = True
             self.last_query_at = now
+            self.mission_query_requested = False
         threading.Thread(
             target=self.query_worker,
             args=(
                 query_generation,
                 request_reason,
+                request_mode,
                 cancel_event,
             ),
             name="vlm-pixel-query",
@@ -809,9 +1156,27 @@ class VlmPixelShadow(Node):
         self,
         query_generation,
         request_reason,
+        request_mode,
         cancel_event,
     ):
         try:
+            if request_mode == "inspection_decision":
+                topdown, navigation_metadata, header = self.inspection_map()
+                result = self.query_inspection(topdown, navigation_metadata, cancel_event)
+                with self.lock:
+                    if cancel_event.is_set() or query_generation != self.query_generation:
+                        return
+                    image = self.latest_image.copy()
+                    if result_has_control(result) and self.args.lock_target:
+                        result["locked"] = True
+                        result["approval_required"] = bool(self.goal_pub)
+                        result["candidate_id"] = str(time.time_ns())
+                        self.locked_result = result
+                self.publish_result(
+                    result, image, header, topdown=topdown, metadata=navigation_metadata,
+                )
+                return
+
             # Every VLM request is an on-demand observation. The five-second
             # point-cloud window is already in Go2 memory, so this renders a
             # snapshot without starting another scan.
@@ -846,11 +1211,32 @@ class VlmPixelShadow(Node):
                 % navigation_metadata.get("snapshot_sequence")
             )
             with self.lock:
+                if cancel_event.is_set() or query_generation != self.query_generation:
+                    return
                 if self.latest_image is None or self.latest_camera_info is None:
                     raise RuntimeError("camera frame unavailable after snapshot")
                 image = self.latest_image.copy()
                 header = self.latest_image_header
                 camera_info = self.latest_camera_info
+                force_inspection = self.force_inspect_next
+                self.force_inspect_next = False
+            if force_inspection:
+                result = self.inspection_candidate_result(
+                    {
+                        "inspect": 360,
+                        "reason": "任務流程要求重新環視當前路口。",
+                    },
+                    0.0,
+                    navigation_metadata=navigation_metadata,
+                )
+                result["approval_required"] = bool(self.goal_pub)
+                with self.lock:
+                    if self.args.lock_target:
+                        result["locked"] = True
+                        result["candidate_id"] = str(time.time_ns())
+                        self.locked_result = result
+                self.publish_result(result, image, header)
+                return
             result = self.query(
                 image,
                 header,
@@ -901,6 +1287,7 @@ class VlmPixelShadow(Node):
                     and has_control
                 ):
                     result["locked"] = True
+                    result["candidate_id"] = str(time.time_ns())
                     self.locked_result = result
             if superseded:
                 self.get_logger().info(
@@ -929,6 +1316,8 @@ class VlmPixelShadow(Node):
                 "VLM generation interrupted by reselect"
             )
         except Exception as exc:
+            if cancel_event.is_set():
+                return
             result = {
                 "ok": False,
                 "error": str(exc),
@@ -944,7 +1333,7 @@ class VlmPixelShadow(Node):
             )
         finally:
             with self.lock:
-                self.busy = False
+                self.busy = self.turn_in_progress
                 if self.active_cancel_event is cancel_event:
                     self.active_cancel_event = None
 
@@ -957,21 +1346,59 @@ class VlmPixelShadow(Node):
         goal.pose.position.y = float(target[1])
         goal.pose.position.z = 0.0
         goal.pose.orientation.w = 1.0
-        self.goal_pub.publish(goal)
+        stamp = goal.header.stamp
+        result["goal_id"] = "%d:%d" % (stamp.sec, stamp.nanosec)
         self.goal_published = True
+        with self.lock:
+            self.last_passage_xy = None
         result["goal_publishing"] = True
-        result["goal_topic"] = self.args.goal_topic
+        mission = bool(self.mission_context_snapshot().get("instruction"))
+        result["goal_topic"] = "/planning/mission_goal" if mission else self.args.goal_topic
+        self.status_pub.publish(String(data=json.dumps(result, ensure_ascii=False)))
+        (self.mission_goal_pub if mission else self.goal_pub).publish(goal)
         self.get_logger().info(
             "Published one-shot VLM goal to %s: [%.3f, %.3f, 0.000]"
             % (
-                self.args.goal_topic,
+                result["goal_topic"],
                 goal.pose.position.x,
                 goal.pose.position.y,
             )
         )
 
-    def execute_sport_turn(self, result):
-        turn_deg = float(result["turn_delta_deg"])
+    def turn_check_callback(self, message):
+        try:
+            result = json.loads(message.data)
+        except json.JSONDecodeError:
+            return
+        with self.lock:
+            if isinstance(result, dict) and result.get("request_id") == self.turn_check_id:
+                self.turn_check_response = result
+                self.turn_check_ready.set()
+
+    def check_turn(self, turn_deg, cancel_event):
+        with self.turn_check_lock:
+            return self._request_turn_check(turn_deg, cancel_event)
+
+    def _request_turn_check(self, turn_deg, cancel_event):
+        with self.lock:
+            self.turn_check_id = str(time.time_ns())
+            self.turn_check_ready.clear()
+            self.turn_check_response = None
+        self.navigation_command_pub.publish(
+            String(data=f"check_turn {self.turn_check_id} {turn_deg}")
+        )
+        deadline = time.monotonic() + 2.5
+        while not self.turn_check_ready.wait(0.1):
+            if cancel_event.is_set() or time.monotonic() >= deadline:
+                return None, "转向已取消或未收到 SCAN 扫掠检查回执。"
+        if cancel_event.is_set():
+            return None, "转向已取消。"
+        return self.turn_check_response["ok"], self.turn_check_response["reason"]
+
+    def run_sport_turn(self, turn_deg, yaw_rate):
+        clear, detail = self.check_turn(turn_deg, self.turn_cancel)
+        if not clear:
+            return False, detail, True
         direction = "left" if turn_deg > 0.0 else "right"
         command = [
             str(self.args.turn_script),
@@ -980,37 +1407,54 @@ class VlmPixelShadow(Node):
             "--angle-deg",
             "%.2f" % abs(turn_deg),
             "--yaw-rate",
-            "%.3f" % self.args.turn_yaw_rate,
+            "%.3f" % yaw_rate,
             "--rate-hz",
             "%.1f" % self.args.turn_command_rate,
+            "--watch-stdin",
         ]
+        try:
+            with tempfile.TemporaryFile() as output, subprocess.Popen(
+                command, cwd=str(LOCAL_WS), stdin=subprocess.PIPE,
+                stdout=output, stderr=subprocess.STDOUT,
+            ) as turn:
+                deadline = time.monotonic() + self.args.turn_timeout
+                while turn.poll() is None:
+                    if self.turn_cancel.is_set() or time.monotonic() >= deadline:
+                        turn.stdin.close()
+                        try:
+                            turn.wait(timeout=3.5)
+                        except subprocess.TimeoutExpired:
+                            turn.kill()
+                        return False, "转向已取消或超时。", False
+                    try:
+                        turn.stdin.write(b".")
+                        turn.stdin.flush()
+                    except BrokenPipeError:
+                        break
+                    self.turn_cancel.wait(0.25)
+                return_code = turn.wait(timeout=3.5)
+                output.seek(max(0, output.tell() - 1200))
+                detail = output.read().decode(errors="replace").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc), False
+        if return_code:
+            return False, "turn script exited with %d: %s" % (return_code, detail), False
+        return True, detail, False
+
+    def execute_sport_turn(self, result):
+        turn_deg = float(result["turn_delta_deg"])
+        direction = "left" if turn_deg > 0.0 else "right"
         self.get_logger().info(
             "Executing approved in-place turn: %s %.2f deg"
             % (direction, abs(turn_deg))
         )
-        success = False
-        detail = ""
+        success, detail, rejected = False, "", False
         try:
-            completed = subprocess.run(
-                command,
-                cwd=str(LOCAL_WS),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                timeout=self.args.turn_timeout,
-                check=False,
-            )
-            detail = (completed.stdout or "").strip()[-1200:]
-            success = completed.returncode == 0
-            if not success:
-                detail = (
-                    "turn script exited with %d: %s"
-                    % (completed.returncode, detail)
-                )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            detail = str(exc)
+            success, detail, rejected = self.run_sport_turn(turn_deg, self.args.turn_yaw_rate)
         finally:
             with self.lock:
+                if success:
+                    self.last_passage_xy = result.get("passage_xy")
                 self.locked_result = None
                 self.goal_published = False
                 self.last_query_at = 0.0
@@ -1042,7 +1486,16 @@ class VlmPixelShadow(Node):
                             "ok": success,
                             "turn_executing": False,
                             "turn_completed": success,
+                            "mission_event": (
+                                "turn_rejected" if rejected else
+                                ("turn_completed" if success else "turn_failed")
+                            ),
+                            "control_mode": result.get("control_mode"),
                             "turn_delta_deg": round(turn_deg, 2),
+                            "reason": result.get(
+                                "reason",
+                                "原地转向完成。",
+                            ),
                             "detail": detail,
                         },
                         ensure_ascii=False,
@@ -1059,10 +1512,144 @@ class VlmPixelShadow(Node):
                 % detail
             )
 
+    def execute_inspection(self, result):
+        reason = str(
+            result.get("reason")
+            or "操作员批准360度环视。"
+        ).strip()
+        with self.lock:
+            self.inspection_frames = []
+            self.inspection_clouds.clear()
+            self.inspection_collecting = True
+            self.inspection_yaw = (
+                self.latest_odom_pose[2] if self.latest_odom_pose is not None else None
+            )
+            self.inspection_travel_deg = 0.0
+        self.get_logger().info(
+            "Executing approved 360-degree inspection at %.2f rad/s"
+            % self.args.inspect_yaw_rate
+        )
+        success, detail, rejected = False, "", False
+        try:
+            success, detail, rejected = self.run_sport_turn(360.0, self.args.inspect_yaw_rate)
+        finally:
+            with self.lock:
+                self.inspection_collecting = False
+                frame_count = len(self.inspection_frames)
+                travel_deg = self.inspection_travel_deg
+                has_clouds = bool(self.inspection_clouds)
+                self.locked_result = None
+                self.goal_published = False
+                self.last_query_at = 0.0
+                self.last_topdown_mtime_ns = None
+                self.query_generation += 1
+                self.turn_in_progress = False
+                self.busy = False
+                self.mission_query_requested = False
+            if success and (frame_count != 8 or travel_deg < 345.0 or not has_clouds):
+                success = False
+                detail = "环视数据不完整（转角 %.1f 度，相机 %d 帧）" % (
+                    travel_deg, frame_count
+                )
+            markers = MarkerArray()
+            clear = Marker()
+            clear.action = Marker.DELETEALL
+            clear.header.frame_id = self.args.frame_id
+            clear.header.stamp = self.get_clock().now().to_msg()
+            markers.markers.append(clear)
+            self.marker_pub.publish(markers)
+            self.publish_stream_event(
+                {
+                    "type": (
+                        "inspection_done"
+                        if success
+                        else "inspection_failed"
+                    ),
+                    "frame_count": frame_count,
+                    "detail": detail,
+                }
+            )
+            if success:
+                self.publish_mission_event(
+                    "inspect_completed",
+                    reason,
+                    control_mode="inspect_360",
+                    inspect_completed=True,
+                    camera_frame_count=frame_count,
+                )
+            elif rejected:
+                self.publish_mission_event(
+                    "turn_rejected", detail, ok=False,
+                    control_mode="inspect_360", turn_delta_deg=360.0,
+                )
+            else:
+                self.publish_mission_event(
+                    "inspect_failed",
+                    "360度环视失败：%s" % detail,
+                    ok=False,
+                    control_mode="inspect_360",
+                )
+
+    def publish_mission_event(self, event, reason, **values):
+        payload = {
+            "ok": bool(values.pop("ok", True)),
+            "mission_event": str(event),
+            "reason": str(reason or "").strip(),
+            "unix_time": time.time(),
+        }
+        payload.update(values)
+        self.status_pub.publish(
+            String(data=json.dumps(payload, ensure_ascii=False))
+        )
+
+    def prepare_fresh_query(
+        self,
+        mode,
+        reason,
+        force_inspect=False,
+    ):
+        with self.lock:
+            if self.turn_in_progress:
+                self.get_logger().warning(
+                    "Navigation request ignored while a turn is executing"
+                )
+                return None
+            had_target = self.locked_result is not None
+            cancel_event = self.active_cancel_event
+            self.locked_result = None
+            self.goal_published = False
+            self.last_query_at = 0.0
+            self.last_topdown_mtime_ns = None
+            self.query_generation += 1
+            self.next_request_reason = reason
+            self.mission_request_mode = mode
+            self.mission_query_requested = True
+            self.force_inspect_next = bool(force_inspect)
+            if cancel_event is not None:
+                cancel_event.cancel()
+        markers = MarkerArray()
+        clear = Marker()
+        clear.action = Marker.DELETEALL
+        markers.markers.append(clear)
+        self.marker_pub.publish(markers)
+        return had_target
+
     def approval_callback(self, message):
-        command = message.data.strip().lower()
+        command = message.data.strip()
+        candidate_id = None
+        if command.startswith("{"):
+            try:
+                approval = json.loads(command)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(approval, dict) or not isinstance(approval.get("command"), str):
+                return
+            command = approval.get("command", "")
+            candidate_id = approval.get("candidate_id")
+        command = command.lower()
         if command == "clear_memory":
             with self.lock:
+                self.last_passage_xy = None
                 self.chat_history.clear()
                 self.decision_history_world.clear()
                 self.next_request_reason = "operator cleared VLM memory"
@@ -1090,28 +1677,28 @@ class VlmPixelShadow(Node):
             )
             return
 
-        if command == "reselect":
-            with self.lock:
-                if self.turn_in_progress:
-                    self.get_logger().warning(
-                        "Reselect ignored while in-place turn is executing"
-                    )
-                    return
-                had_target = self.locked_result is not None
-                cancel_event = self.active_cancel_event
-                self.locked_result = None
-                self.goal_published = False
-                self.last_query_at = 0.0
-                self.last_topdown_mtime_ns = None
-                self.query_generation += 1
-                self.next_request_reason = "operator requested a reselect"
-                if cancel_event is not None:
-                    cancel_event.cancel()
-            markers = MarkerArray()
-            clear = Marker()
-            clear.action = Marker.DELETEALL
-            markers.markers.append(clear)
-            self.marker_pub.publish(markers)
+        if command in ("reselect", "inspect"):
+            mission_phase = self.mission_context_snapshot().get("phase")
+            if mission_phase in {
+                "STOPPING", "ABORTED", "TARGET_FOUND", "EXPLORATION_EXHAUSTED",
+                "MOVING", "BACKTRACK_APPROVAL", "BACKTRACKING", "RECOVERING",
+            }:
+                return
+            retry_inspection = (
+                command == "reselect"
+                and mission_phase == "JUNCTION_DECISION"
+            )
+            had_target = self.prepare_fresh_query(
+                "inspection_decision" if retry_inspection else "navigation",
+                (
+                    "mission requested a fresh camera decision"
+                    if command == "reselect"
+                    else "mission requested a 360-degree inspection check"
+                ),
+                force_inspect=command == "inspect",
+            )
+            if had_target is None:
+                return
             self.status_pub.publish(
                 String(
                     data=json.dumps(
@@ -1120,13 +1707,40 @@ class VlmPixelShadow(Node):
                             "approval_required": False,
                             "reselecting": True,
                             "had_target": had_target,
+                            "mission_event": (
+                                "inspection_check_requested"
+                                if command == "inspect"
+                                else ""
+                            ),
                         }
                     )
                 )
             )
             self.get_logger().info(
-                "RViz requested reselect; fresh camera+top-down snapshot "
-                "will be captured before the next VLM query"
+                "Fresh camera+top-down snapshot requested for %s"
+                % command
+            )
+            return
+
+        if command == "hold":
+            with self.lock:
+                self.turn_cancel.set()
+                cancel_event = self.active_cancel_event
+                self.mission_query_requested = False
+                self.locked_result = None
+                self.goal_published = False
+                if cancel_event is not None:
+                    cancel_event.cancel()
+            self.status_pub.publish(
+                String(
+                    data=json.dumps(
+                        {
+                            "ok": True,
+                            "approval_required": False,
+                            "held": True,
+                        }
+                    )
+                )
             )
             return
 
@@ -1141,6 +1755,11 @@ class VlmPixelShadow(Node):
                 self.get_logger().warning(
                     "Approval ignored: no VLM target is locked"
                 )
+                return
+            if self.mission_context.get("instruction") and (
+                candidate_id is None
+                or candidate_id != self.locked_result.get("candidate_id")
+            ):
                 return
             if self.goal_published:
                 self.get_logger().warning(
@@ -1158,13 +1777,89 @@ class VlmPixelShadow(Node):
             self.locked_result["approval_required"] = False
             self.locked_result["approved"] = True
             approved_result = dict(self.locked_result)
-            is_turn = (
-                approved_result.get("control_mode") == "sport_turn"
-            )
-            if is_turn:
+            control_mode = approved_result.get("control_mode")
+            is_sport_turn = control_mode == "sport_turn"
+            is_inspection = control_mode == "inspect_360"
+            is_branch_turn = control_mode == "junction_branch"
+            is_target = control_mode == "target_candidate"
+            if is_sport_turn or is_inspection or is_branch_turn:
+                self.turn_cancel.clear()
                 self.goal_published = True
                 self.turn_in_progress = True
                 self.busy = True
+
+        if is_target:
+            reason = str(
+                approved_result.get("reason")
+                or "操作员确认已看到任务目标。"
+            ).strip()
+            self.publish_mission_event(
+                "target_approved",
+                reason,
+                control_mode="target_candidate",
+                approved=True,
+            )
+            with self.lock:
+                self.locked_result = None
+                self.goal_published = False
+            return
+
+        if is_inspection:
+            self.publish_mission_event(
+                "inspect_executing",
+                approved_result.get("reason")
+                or "操作员批准360度环视。",
+                control_mode="inspect_360",
+            )
+            threading.Thread(
+                target=self.execute_inspection,
+                args=(approved_result,),
+                name="vlm-inspection-turn",
+                daemon=True,
+            ).start()
+            return
+
+        if is_branch_turn and abs(approved_result["turn_delta_deg"]) < 0.5:
+            with self.lock:
+                self.locked_result = None
+                self.goal_published = self.turn_in_progress = self.busy = False
+            self.publish_mission_event("branch_approved", approved_result.get("reason"))
+            return
+
+        if is_sport_turn or is_branch_turn:
+            self.status_pub.publish(
+                String(
+                    data=json.dumps(
+                        {
+                            "ok": True,
+                            "approval_required": False,
+                            "turn_executing": True,
+                            "mission_event": "turn_executing",
+                            "control_mode": control_mode,
+                            "turn_delta_deg": approved_result["turn_delta_deg"],
+                            "reason": approved_result.get("reason", ""),
+                        }
+                    )
+                )
+            )
+            self.record_approved_decision(
+                approved_result,
+                "operator approved",
+                {
+                    "snapshot": {
+                        "captured_at": (
+                            approved_result.get("navigation_context") or {}
+                        ).get("captured_at")
+                    }
+                },
+            )
+            threading.Thread(
+                target=self.execute_sport_turn,
+                args=(approved_result,),
+                name="vlm-sport-turn",
+                daemon=True,
+            ).start()
+            return
         self.record_approved_decision(
             approved_result,
             "operator approved",
@@ -1176,32 +1871,8 @@ class VlmPixelShadow(Node):
                 }
             },
         )
-        if is_turn:
-            self.status_pub.publish(
-                String(
-                    data=json.dumps(
-                        {
-                            "ok": True,
-                            "approval_required": False,
-                            "turn_executing": True,
-                            "turn_delta_deg": approved_result[
-                                "turn_delta_deg"
-                            ],
-                        }
-                    )
-                )
-            )
-            threading.Thread(
-                target=self.execute_sport_turn,
-                args=(approved_result,),
-                name="vlm-sport-turn",
-                daemon=True,
-            ).start()
-            return
+        approved_result["mission_event"] = "goal_publishing"
         self.publish_goal(approved_result)
-        self.status_pub.publish(
-            String(data=json.dumps(approved_result, ensure_ascii=False))
-        )
 
     def prepare_navigation_context(self):
         camera_path = Path(self.args.navigation_camera_image)
@@ -1254,6 +1925,20 @@ class VlmPixelShadow(Node):
     ):
         """Reuse the original camera-ray and LiDAR-ground back-projection."""
         metadata = navigation_metadata or {}
+        if int(decision.get("inspect", 0) or 0) == 360:
+            return self.inspection_candidate_result(
+                decision,
+                elapsed_ms,
+                preliminary=preliminary,
+                navigation_metadata=metadata,
+            )
+        if int(decision.get("target_found", 0) or 0) == 1:
+            return self.target_candidate_result(
+                decision,
+                elapsed_ms,
+                preliminary=preliminary,
+                navigation_metadata=metadata,
+            )
         if decision.get("map_x") is None or decision.get("map_y") is None:
             raise RuntimeError("VLM camera decision has no image point")
         x_norm = float(decision["map_x"])
@@ -1288,6 +1973,7 @@ class VlmPixelShadow(Node):
 
         camera_frame = header.frame_id or camera_info.header.frame_id
         query_time = Time.from_msg(header.stamp)
+        cloud_snapshot = self.lidar_cloud_snapshot(query_time)
         transform, tf_latest = self.lookup_transform(
             camera_frame, query_time
         )
@@ -1303,19 +1989,12 @@ class VlmPixelShadow(Node):
         ray_world = rotation @ ray_camera
         ray_world /= np.linalg.norm(ray_world)
 
-        ground_normal, ground_offset, ground_debug = self.ground_plane()
-        denominator = float(np.dot(ground_normal, ray_world))
-        if denominator >= -1e-5:
-            raise RuntimeError("selected camera ray does not hit the ground")
-        ray_length = -(
-            float(np.dot(ground_normal, camera_origin)) + ground_offset
-        ) / denominator
-        if ray_length < self.args.min_camera_target_range:
-            raise RuntimeError(
-                "selected camera ground point is too close: %.3f m"
-                % ray_length
-            )
-        ground_intersection = camera_origin + ray_length * ray_world
+        ground_normal, ground_offset, ground_debug = self.ground_plane(
+            cloud_snapshot
+        )
+        ground_intersection = intersect_ground(
+            camera_origin, ray_world, ground_normal, ground_offset, self.args.min_camera_target_range
+        )
         target, target_debug = self.lidar_target_for_ray(
             camera_origin,
             ray_world,
@@ -1326,6 +2005,7 @@ class VlmPixelShadow(Node):
             query_time,
             camera_info,
             np.asarray([u, v], dtype=np.float64),
+            cloud_snapshot,
         )
 
         distance_transform, distance_tf_latest = self.lookup_transform(
@@ -1410,9 +2090,50 @@ class VlmPixelShadow(Node):
             "scene": "vlm_camera_ground",
             "locked": False,
             "confidence": 1.0,
-            "reason": "VLM selected a ground point in the front camera.",
+            "reason": str(
+                decision.get("reason")
+                or "VLM selected a ground point in the front camera."
+            ).strip(),
             "tf_latest": tf_latest,
             "distance_tf_latest": distance_tf_latest,
+            "elapsed_ms": round(elapsed_ms, 1),
+        }
+        if preliminary:
+            result["preliminary"] = True
+        return result
+
+    def target_candidate_result(
+        self,
+        decision,
+        elapsed_ms,
+        preliminary=False,
+        navigation_metadata=None,
+    ):
+        del navigation_metadata
+        reason = str(
+            decision.get("reason")
+            or "VLM認為任務目標已出現在前方畫面。"
+        ).strip()
+        result = {
+            "ok": True,
+            "walkable": True,
+            "goal_publishing": False,
+            "pixel": None,
+            "pixel_source": "target_candidate",
+            "camera_pixel": None,
+            "camera_visible": True,
+            "map_pixel": None,
+            "target_xyz": None,
+            "target_distance_m": None,
+            "target_source": "vlm_target_check",
+            "recommended_action": "stop",
+            "heading_delta_deg": 0.0,
+            "control_mode": "target_candidate",
+            "scene": "requested_target_visible",
+            "locked": False,
+            "confidence": 1.0,
+            "reason": reason,
+            "mission_event": "target_candidate",
             "elapsed_ms": round(elapsed_ms, 1),
         }
         if preliminary:
@@ -1422,17 +2143,26 @@ class VlmPixelShadow(Node):
     def topdown_decision_to_turn_result(
         self,
         decision,
-        topdown_image,
+        view_range,
         elapsed_ms,
         preliminary=False,
         navigation_metadata=None,
     ):
-        """Convert a VLM top-down heading estimate into a Sport turn action."""
-        del topdown_image
-        metadata = navigation_metadata or {}
-        if decision.get("turn_deg") is None:
-            raise RuntimeError("VLM top-down decision has no turn angle")
-        turn_deg = normalize_sport_turn_deg(decision["turn_deg"])
+        """Build an in-place turn toward the chosen passage."""
+        metadata = navigation_metadata
+        if decision.get("blocked"):
+            return {
+                "ok": True, "walkable": False, "mission_event": "motion_blocked",
+                "reason": decision.get("reason") or "俯视图中未找到连续通道。",
+            }
+        if decision.get("map_x") is None or decision.get("map_y") is None:
+            raise RuntimeError("VLM top-down decision has no passage point")
+        turn_deg, passage_xy = passage_heading(decision, metadata, view_range)
+        if abs(turn_deg) < 0.5:
+            return {
+                "ok": True, "walkable": False, "mission_event": "motion_blocked",
+                "reason": "通道已在正前方，等待相机重新选点。",
+            }
         robot_pose = metadata.get("robot_pose") or {}
         if not all(
             key in robot_pose
@@ -1447,14 +2177,11 @@ class VlmPixelShadow(Node):
             ],
             dtype=np.float64,
         )
-        absolute_turn = abs(turn_deg)
         action = (
             "turn_left"
             if turn_deg > 0.0
             else "turn_right"
         )
-        if absolute_turn >= 170.0:
-            action = "turn_around"
         result = {
             "ok": True,
             "walkable": True,
@@ -1479,6 +2206,7 @@ class VlmPixelShadow(Node):
             "recommended_action": action,
             "heading_delta_deg": round(turn_deg, 2),
             "turn_delta_deg": round(turn_deg, 2),
+            "passage_xy": passage_xy,
             "turn_direction": (
                 "left" if turn_deg > 0.0 else "right"
             ),
@@ -1487,16 +2215,123 @@ class VlmPixelShadow(Node):
             "scene": "vlm_topdown_in_place_turn",
             "locked": False,
             "confidence": 1.0,
-            "reason": (
-                "Camera was blocked near a wall; VLM estimated the "
-                "nearest open passage heading from the top-down map."
-            ),
+            "reason": str(
+                decision.get("reason") or "对准俯视图上选中的通道。"
+            ).strip(),
             "tf_latest": True,
             "distance_tf_latest": True,
             "elapsed_ms": round(elapsed_ms, 1),
         }
         if preliminary:
             result["preliminary"] = True
+        return result
+
+    def inspection_candidate_result(
+        self,
+        decision,
+        elapsed_ms,
+        preliminary=False,
+        navigation_metadata=None,
+    ):
+        del navigation_metadata
+        reason = str(
+            decision.get("reason")
+            or "相機和俯視圖疑似分叉或死路，需要完整環視。"
+        ).strip()
+        result = {
+            "ok": True,
+            "walkable": True,
+            "goal_publishing": False,
+            "pixel": None,
+            "pixel_source": "junction_inspection",
+            "camera_pixel": None,
+            "camera_visible": True,
+            "map_pixel": None,
+            "target_xyz": None,
+            "target_distance_m": 0.0,
+            "target_source": "vlm_junction_suspicion",
+            "recommended_action": "inspect",
+            "heading_delta_deg": 360.0,
+            "turn_delta_deg": 360.0,
+            "turn_direction": "left",
+            "control_mode": "inspect_360",
+            "scene": "suspected_junction_or_dead_end",
+            "locked": False,
+            "confidence": 1.0,
+            "reason": reason,
+            "mission_event": "inspect_candidate",
+            "elapsed_ms": round(elapsed_ms, 1),
+        }
+        if preliminary:
+            result["preliminary"] = True
+        return result
+
+    def inspection_decision_to_result(
+        self,
+        decision,
+        elapsed_ms,
+        navigation_metadata,
+        view_range,
+    ):
+        metadata = navigation_metadata or {}
+        robot_pose = metadata.get("robot_pose") or {}
+        reason = str(
+            decision.get("reason")
+            or "完成360度環視後得到路口判斷。"
+        ).strip()
+        is_junction = bool(decision.get("junction"))
+        is_dead_end = bool(decision.get("dead_end"))
+        result = {
+            "ok": True,
+            "walkable": is_junction,
+            "goal_publishing": False,
+            "pixel": None,
+            "pixel_source": "junction_inspection",
+            "camera_pixel": None,
+            "camera_visible": False,
+            "map_pixel": None,
+            "target_xyz": None,
+            "target_distance_m": 0.0,
+            "target_source": "vlm_360_inspection",
+            "recommended_action": "stop",
+            "heading_delta_deg": 0.0,
+            "control_mode": "junction_decision",
+            "scene": (
+                "dead_end"
+                if is_dead_end
+                else ("junction" if is_junction else "corridor")
+            ),
+            "junction": int(is_junction),
+            "dead_end": int(is_dead_end),
+            "locked": False,
+            "confidence": 1.0,
+            "reason": reason,
+            "mission_event": "junction_decision",
+            "elapsed_ms": round(elapsed_ms, 1),
+        }
+        if is_junction and not is_dead_end:
+            branch, passage_xy = passage_heading(decision, metadata, view_range)
+            result["walkable"] = True
+            result["control_mode"] = "junction_branch"
+            result["recommended_action"] = (
+                "turn_left" if branch > 0.0 else "turn_right"
+            )
+            result["heading_delta_deg"] = round(branch, 2)
+            result["turn_delta_deg"] = round(branch, 2)
+            result["turn_direction"] = (
+                "left" if branch > 0.0 else "right"
+            )
+            result["branch"] = round(branch, 2)
+            result["passage_xy"] = passage_xy
+            result["robot_origin"] = [
+                round(float(robot_pose.get("x", 0.0)), 4),
+                round(float(robot_pose.get("y", 0.0)), 4),
+                round(float(robot_pose.get("z", 0.0)), 4),
+            ]
+            result["robot_yaw_deg"] = round(
+                math.degrees(float(robot_pose.get("yaw_rad", 0.0))),
+                2,
+            )
         return result
 
     def query(
@@ -1528,6 +2363,33 @@ class VlmPixelShadow(Node):
         system_prompt_path.parent.mkdir(parents=True, exist_ok=True)
         history_messages = self.chat_history_snapshot()
         query_requests = []
+        mission_mode = bool(
+            self.mission_context_snapshot().get("instruction")
+        )
+        clean_topdown = cv2.imread(
+            str(navigation_topdown_path), cv2.IMREAD_COLOR
+        )
+        if clean_topdown is None:
+            raise RuntimeError(
+                "cannot read top-down snapshot: %s"
+                % navigation_topdown_path
+            )
+        query_topdown = overlay_decision_history(
+            clean_topdown,
+            navigation_metadata,
+            self.decision_history_snapshot(),
+        )
+        with self.lock:
+            passage = self.last_passage_xy
+        if passage is not None:
+            passage_pixel = world_xyz_to_topdown_pixel(
+                passage, query_topdown.shape[1::-1], navigation_metadata
+            )
+            if passage_pixel is not None:
+                cv2.drawMarker(
+                    query_topdown, passage_pixel, (255, 0, 255), cv2.MARKER_CROSS, 22, 2
+                )
+        heading_up, view_range = heading_up_topdown(query_topdown, navigation_metadata)
 
         def run_request(
             navigation_mode,
@@ -1610,8 +2472,23 @@ class VlmPixelShadow(Node):
                     values.get("map_x") is not None
                     and values.get("map_y") is not None
                 )
-                has_turn = values.get("turn_deg") is not None
-                if not has_point and not has_turn:
+                has_turn = values.get("turn_deg") is not None or values.get("blocked")
+                has_inspection = int(values.get("inspect", 0) or 0) == 360
+                has_target = int(values.get("target_found", 0) or 0) == 1
+                has_junction = (
+                    "junction" in values
+                    and (
+                        "dead_end" in values
+                        or "branch" in values
+                    )
+                )
+                if not (
+                    has_point
+                    or has_turn
+                    or has_inspection
+                    or has_target
+                    or has_junction
+                ):
                     return
                 if project_decision is None:
                     return
@@ -1635,7 +2512,7 @@ class VlmPixelShadow(Node):
                     ):
                         raise QueryCancelled("VLM generation superseded")
                     has_control = result_has_control(quick_result)
-                    if self.args.lock_target and has_control:
+                    if self.args.lock_target and has_control and not mission_mode:
                         self.locked_result = quick_result
                 self.publish_result(quick_result, query_camera, header)
                 self.publish_stream_event(
@@ -1698,10 +2575,25 @@ class VlmPixelShadow(Node):
                 decision.get("map_x") is not None
                 and decision.get("map_y") is not None
             )
-            has_turn = decision.get("turn_deg") is not None
-            if not has_point and not has_turn:
+            has_turn = decision.get("turn_deg") is not None or decision.get("blocked")
+            has_inspection = int(decision.get("inspect", 0) or 0) == 360
+            has_target = int(decision.get("target_found", 0) or 0) == 1
+            has_junction = (
+                "junction" in decision
+                and (
+                    "dead_end" in decision
+                    or "branch" in decision
+                )
+            )
+            if not (
+                has_point
+                or has_turn
+                or has_inspection
+                or has_target
+                or has_junction
+            ):
                 raise RuntimeError(
-                    "VLM response contains no point or turn angle"
+                    "VLM response contains no navigation decision"
                 )
             return decision, project_decision(
                 decision, elapsed_ms, False
@@ -1709,6 +2601,9 @@ class VlmPixelShadow(Node):
 
         encoded_camera = cv2.imencode(
             ".jpg", query_camera, [cv2.IMWRITE_JPEG_QUALITY, 82]
+        )[1].tobytes()
+        encoded_topdown = cv2.imencode(
+            ".jpg", heading_up, [cv2.IMWRITE_JPEG_QUALITY, 82]
         )[1].tobytes()
         camera_path = str(navigation_camera_path)
         topdown_path = str(navigation_topdown_path)
@@ -1726,13 +2621,29 @@ class VlmPixelShadow(Node):
 
         camera_fallback_reason = ""
         try:
+            if mission_mode:
+                camera_system_prompt = MISSION_CAMERA_SYSTEM_PROMPT.format(
+                    history=self.mission_history_prompt()
+                )
+                camera_prompt = self.mission_camera_prompt()
+                camera_images = [encoded_camera, encoded_topdown]
+                camera_images_paths = [camera_path, topdown_path]
+            else:
+                camera_system_prompt = CAMERA_ROUTER_SYSTEM_PROMPT
+                camera_prompt = CAMERA_USER_PROMPT
+                camera_images = [encoded_camera]
+                camera_images_paths = [camera_path]
             camera_decision, result = run_request(
                 "camera",
-                "CAMERA_ROUTER_SYSTEM_PROMPT",
-                CAMERA_ROUTER_SYSTEM_PROMPT,
-                CAMERA_USER_PROMPT,
-                [encoded_camera],
-                [camera_path],
+                (
+                    "MISSION_CAMERA_SYSTEM_PROMPT"
+                    if mission_mode
+                    else "CAMERA_ROUTER_SYSTEM_PROMPT"
+                ),
+                camera_system_prompt,
+                camera_prompt,
+                camera_images,
+                camera_images_paths,
                 project_camera,
             )
         except RuntimeError as exc:
@@ -1761,39 +2672,24 @@ class VlmPixelShadow(Node):
                     "VLM camera request returned no floor point"
                 )
             result["navigation_mode"] = "camera"
-            result["query_images"] = [camera_path]
-            result["point_selection_images"] = [camera_path]
+            result["query_images"] = camera_images_paths
+            result["point_selection_images"] = camera_images_paths
             result["query_requests"] = query_requests
             result["query_system_prompt_name"] = (
-                "CAMERA_ROUTER_SYSTEM_PROMPT"
+                "MISSION_CAMERA_SYSTEM_PROMPT"
+                if mission_mode
+                else "CAMERA_ROUTER_SYSTEM_PROMPT"
             )
             return result
 
-        clean_topdown = cv2.imread(
-            str(navigation_topdown_path), cv2.IMREAD_COLOR
-        )
-        if clean_topdown is None:
-            raise RuntimeError(
-                "cannot read top-down snapshot: %s"
-                % navigation_topdown_path
-            )
-        query_topdown = annotate_topdown_query(
-            clean_topdown,
-            float(navigation_metadata.get("range_m", 5.0)),
-        )
-        query_topdown = overlay_decision_history(
-            query_topdown,
-            navigation_metadata,
-            self.decision_history_snapshot(),
-        )
-        encoded_topdown = cv2.imencode(
-            ".jpg", query_topdown, [cv2.IMWRITE_JPEG_QUALITY, 82]
+        passage_image = cv2.imencode(
+            ".jpg", annotate_query_image(heading_up), [cv2.IMWRITE_JPEG_QUALITY, 82]
         )[1].tobytes()
 
         def project_topdown(values, elapsed_ms, preliminary):
             return self.topdown_decision_to_turn_result(
                 values,
-                clean_topdown,
+                view_range,
                 elapsed_ms,
                 preliminary=preliminary,
                 navigation_metadata=navigation_metadata,
@@ -1803,9 +2699,8 @@ class VlmPixelShadow(Node):
             "topdown_localization",
             "TOPDOWN_LOCALIZATION_SYSTEM_PROMPT",
             TOPDOWN_LOCALIZATION_SYSTEM_PROMPT,
-            "Current heading is blocked. Pick connected gray floor. "
-            "Output non-zero turn: N only.",
-            [encoded_topdown],
+            "Mark the centerline of the passage to face.",
+            [passage_image],
             [topdown_path],
             project_topdown,
         )
@@ -1823,6 +2718,171 @@ class VlmPixelShadow(Node):
         result["query_requests"] = query_requests
         result["query_system_prompt_name"] = (
             "TOPDOWN_LOCALIZATION_SYSTEM_PROMPT"
+        )
+        return result
+
+    def inspection_map(self):
+        with self.lock:
+            clouds = list(self.inspection_clouds)
+            position, rotation, yaw = self.latest_odom_pose
+            header = self.latest_image_header
+        snapshot = self.lidar_cloud_snapshot(Time.from_msg(header.stamp), clouds)
+        tools_dir = str(LOCAL_WS / "debug" / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from capture_mid360_topdown import (
+            load_dual_cylinder_model,
+            render_green_points_topdown,
+            sensor_geometry,
+        )
+
+        geometry = sensor_geometry()
+        imu_origin = position + rotation @ geometry["imu_position_base"]
+        config = LOCAL_WS / "src/planner/plan_manage/config/planner.yaml"
+        radius, offset, resolution = load_dual_cylinder_model(config)
+        with io.BytesIO() as png:
+            metadata = render_green_points_topdown(
+                snapshot["points_world"] - imu_origin, None, None,
+                5.0, 1.20, 0.01, png, geometry, radius, offset, resolution,
+                map_heading_rad=math.radians(yaw),
+            )
+            full_map = cv2.imdecode(np.frombuffer(png.getvalue(), np.uint8), cv2.IMREAD_COLOR)
+        left, top, right, bottom = metadata["map_panel_box"]
+        metadata.update(
+            map_orientation="world_fixed",
+            map_origin_world_xyz_m=imu_origin.tolist(),
+            robot_pose={
+                "x": float(position[0]), "y": float(position[1]), "z": float(position[2]),
+                "yaw_rad": math.radians(yaw),
+            },
+        )
+        return full_map[top:bottom, left:right], metadata, header
+
+    def query_inspection(self, topdown, navigation_metadata, cancel_event):
+        with self.lock:
+            frames = list(self.inspection_frames)
+        if len(frames) != 8:
+            raise RuntimeError("环视请求缺少按角度采集的 8 张相机图")
+        topdown = overlay_decision_history(
+            topdown,
+            navigation_metadata,
+            self.decision_history_snapshot(),
+        )
+        heading_up, view_range = heading_up_topdown(topdown, navigation_metadata)
+        encoded_images = [
+            cv2.imencode(
+                ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 82]
+            )[1].tobytes()
+            for frame in frames
+        ]
+        encoded_images.append(
+            cv2.imencode(
+                ".jpg", annotate_query_image(heading_up), [cv2.IMWRITE_JPEG_QUALITY, 82]
+            )[1].tobytes()
+        )
+
+        history = self.mission_history_prompt()
+        system_prompt = MISSION_INSPECTION_SYSTEM_PROMPT.format(
+            history=history
+        )
+        prompt = (
+            "Eight camera frames are in turn order, followed by the final "
+            "top-down map. Decide whether the stopped robot is at a junction "
+            "or dead end. At a junction mark one passage centerline on the final image."
+        )
+        junction = self.mission_context_snapshot().get("current_junction") or {}
+        if junction.get("summary"):
+            prompt += "\nCurrent junction: " + junction["summary"]
+
+        self.publish_stream_event(
+            {
+                "type": "reset",
+                "unix_time": time.time(),
+                "images": [],
+                "navigation_mode": "inspection",
+                "system_prompt_name": "MISSION_INSPECTION_SYSTEM_PROMPT",
+                "image_count": len(encoded_images),
+            }
+        )
+        visible_stream = DecisionStreamFilter()
+        request_started = time.monotonic()
+
+        def stream_callback(text, channel):
+            if cancel_event.is_set():
+                raise QueryCancelled("VLM generation cancelled")
+            if channel in ("content", "reasoning") and text:
+                visible = (
+                    visible_stream.feed(text)
+                    if channel == "content"
+                    else ""
+                )
+                if visible:
+                    self.publish_stream_event(
+                        {
+                            "type": "delta",
+                            "channel": "content",
+                            "text": visible,
+                        }
+                    )
+            elif channel == "final":
+                visible = visible_stream.feed("", final=True)
+                if visible:
+                    self.publish_stream_event(
+                        {
+                            "type": "delta",
+                            "channel": "content",
+                            "text": visible,
+                        }
+                    )
+
+        decision = query_json(
+            self.args,
+            prompt,
+            encoded_images,
+            system_prompt=system_prompt,
+            history_messages=self.chat_history_snapshot(),
+            stream_callback=stream_callback,
+            cancel_event=cancel_event,
+        )
+        if (
+            "junction" not in decision
+            or "dead_end" not in decision
+            or (decision["junction"] and decision["dead_end"])
+            or (decision["junction"] and (
+                decision.get("map_x") is None or decision.get("map_y") is None
+            ))
+        ):
+            raise RuntimeError(
+                "VLM inspection response has no junction/dead_end decision"
+            )
+        elapsed_ms = (time.monotonic() - request_started) * 1000.0
+        self.publish_stream_event(
+            {
+                "type": "done",
+                "elapsed_ms": round(elapsed_ms, 1),
+                "navigation_mode": "inspection",
+                "decision": decision,
+            }
+        )
+        result = self.inspection_decision_to_result(
+            decision,
+            elapsed_ms,
+            navigation_metadata,
+            view_range,
+        )
+        result["navigation_mode"] = "inspection"
+        result["query_images"] = []
+        result["point_selection_images"] = []
+        result["query_requests"] = [
+            {
+                "mode": "inspection",
+                "images": [],
+                "image_count": len(encoded_images),
+                "system_prompt_name": "MISSION_INSPECTION_SYSTEM_PROMPT",
+            }
+        ]
+        result["query_system_prompt_name"] = (
+            "MISSION_INSPECTION_SYSTEM_PROMPT"
         )
         return result
 
@@ -1856,44 +2916,15 @@ class VlmPixelShadow(Node):
         query_time,
         camera_info,
         selected_pixel,
+        cloud_snapshot,
     ):
-        with self.lock:
-            cloud = self.latest_cloud
-            cloud_header = self.latest_cloud_header
-        if cloud is None or cloud_header is None:
-            raise RuntimeError("no LiDAR cloud available for target selection")
-
-        points = np.asarray(
-            list(
-                point_cloud2.read_points(
-                    cloud,
-                    field_names=("x", "y", "z"),
-                    skip_nans=True,
-                )
-            ),
-            dtype=np.float64,
+        if cloud_snapshot is None:
+            raise RuntimeError("no LiDAR snapshot available for target selection")
+        points_world = np.asarray(
+            cloud_snapshot["points_world"], dtype=np.float64
         )
-        if points.ndim != 2 or points.shape[0] < 50:
-            raise RuntimeError("LiDAR cloud is too sparse for target selection")
-
-        transform, tf_latest = self.lookup_transform(
-            cloud_header.frame_id, Time.from_msg(cloud_header.stamp)
-        )
-        rotation = quaternion_matrix(transform.transform.rotation)
-        cloud_origin = np.array(
-            [
-                transform.transform.translation.x,
-                transform.transform.translation.y,
-                transform.transform.translation.z,
-            ],
-            dtype=np.float64,
-        )
-        points_world = points @ rotation.T + cloud_origin
-        floor_error = np.abs(
-            points_world @ ground_normal + ground_offset
-        )
-        floor_indices = np.flatnonzero(floor_error <= 0.15)
-
+        if points_world.ndim != 2 or points_world.shape[0] < 50:
+            raise RuntimeError("LiDAR history is too sparse for target selection")
         try:
             world_to_camera = self.tf_buffer.lookup_transform(
                 camera_frame,
@@ -1930,80 +2961,18 @@ class VlmPixelShadow(Node):
         distortion = np.asarray(
             camera_info.d, dtype=np.float64
         ).reshape(-1, 1)
-        pixel_error = np.full(len(points_world), np.inf, dtype=np.float64)
-        forward = points_camera[:, 2] > 0.05
-        if np.any(forward):
-            projected, _ = cv2.fisheye.projectPoints(
-                points_camera[forward].reshape(-1, 1, 3),
-                np.zeros((3, 1), dtype=np.float64),
-                np.zeros((3, 1), dtype=np.float64),
-                camera_matrix,
-                distortion,
-            )
-            projected = projected.reshape(-1, 2)
-            finite = np.all(np.isfinite(projected), axis=1)
-            finite_indices = np.flatnonzero(forward)[finite]
-            pixel_error[finite_indices] = np.linalg.norm(
-                projected[finite] - selected_pixel[np.newaxis, :],
-                axis=1,
-            )
-
-        support_distance = None
-        matched_floor_indices = floor_indices[
-            pixel_error[floor_indices] <= 20.0
-        ]
-        if matched_floor_indices.size:
-            support_distance = float(
-                np.min(
-                    np.linalg.norm(
-                        points_world[matched_floor_indices]
-                        - ground_intersection,
-                        axis=1,
-                    )
-                )
-            )
-        ground_horizontal_range = math.hypot(
-            float(ground_intersection[0] - origin[0]),
-            float(ground_intersection[1] - origin[1]),
+        target, debug = refine_lidar_target(
+            origin, ray_world, ground_normal, ground_offset, ground_intersection,
+            points_world, points_camera, camera_matrix, distortion, selected_pixel,
         )
-        support_limit = max(0.35, 0.20 * ground_horizontal_range)
-        supported = (
-            support_distance is not None and support_distance <= support_limit
+        debug.update(
+            cloud_age_s=cloud_snapshot["cloud_age_s"],
+            history_frames=cloud_snapshot["history_frames"],
+            history_span_s=cloud_snapshot["history_span_s"],
+            cloud_history_exact_tf=cloud_snapshot.get("cloud_history_exact_tf", False),
+            camera_tf_latest=world_to_camera_latest,
         )
-        debug = {
-            "source": (
-                "camera_ground_intersection"
-                if supported
-                else "camera_ground_intersection_sparse_lidar"
-            ),
-            "ground_support_distance_m": (
-                None
-                if support_distance is None
-                else round(support_distance, 3)
-            ),
-            "ground_support_limit_m": round(support_limit, 3),
-            "ground_support_available": supported,
-            "support_points": int(matched_floor_indices.size),
-            "support_pixel_error_px": (
-                None
-                if not matched_floor_indices.size
-                else round(
-                    float(np.min(pixel_error[matched_floor_indices])), 3
-                )
-            ),
-            "cloud_points": int(len(points)),
-            "cloud_age_s": round(
-                max(
-                    0.0,
-                    self.get_clock().now().nanoseconds * 1e-9
-                    - Time.from_msg(cloud_header.stamp).nanoseconds * 1e-9,
-                ),
-                3,
-            ),
-            "tf_latest": tf_latest,
-            "camera_tf_latest": world_to_camera_latest,
-        }
-        return ground_intersection, debug
+        return target, debug
 
     def reproject_locked_result(self, result, header, camera_info):
         target_world = np.asarray(result["target_xyz"], dtype=np.float64)
@@ -2112,151 +3081,15 @@ class VlmPixelShadow(Node):
         )
         return projected
 
-    def ground_plane(self):
-        if self.args.ground_z is not None:
-            return (
-                np.array([0.0, 0.0, 1.0], dtype=np.float64),
-                -float(self.args.ground_z),
-                {
-                    "source": "argument",
-                    "z": round(float(self.args.ground_z), 4),
-                    "normal": [0.0, 0.0, 1.0],
-                },
-            )
+    def ground_plane(self, cloud_snapshot):
+        return ground_plane(cloud_snapshot, self.args.ground_z)
 
-        with self.lock:
-            cloud = self.latest_cloud
-            cloud_header = self.latest_cloud_header
-        if cloud is None or cloud_header is None:
-            raise RuntimeError("no LiDAR cloud available for ground estimation")
-        try:
-            points = np.asarray(
-                list(
-                    point_cloud2.read_points(
-                        cloud,
-                        field_names=("x", "y", "z"),
-                        skip_nans=True,
-                    )
-                ),
-                dtype=np.float64,
-            )
-        except Exception as exc:
-            raise RuntimeError("cannot read LiDAR cloud: %s" % exc)
-        if points.ndim != 2 or points.shape[0] < 50:
-            raise RuntimeError("LiDAR cloud is too sparse for ground estimation")
-
-        transform, tf_latest = self.lookup_transform(
-            cloud_header.frame_id, Time.from_msg(cloud_header.stamp)
-        )
-        rotation = quaternion_matrix(transform.transform.rotation)
-        origin = np.array(
-            [
-                transform.transform.translation.x,
-                transform.transform.translation.y,
-                transform.transform.translation.z,
-            ],
-            dtype=np.float64,
-        )
-        points_world = points @ rotation.T + origin
-        radius = np.hypot(
-            points_world[:, 0] - origin[0],
-            points_world[:, 1] - origin[1],
-        )
-        ground_candidates = points_world[
-            (radius > 0.45)
-            & (radius < 6.0)
-            & (points_world[:, 2] < origin[2] - 0.15)
-        ]
-        if len(ground_candidates) < 30:
-            raise RuntimeError("not enough nearby points to estimate the ground")
-
-        z_values = ground_candidates[:, 2]
-        lower = min(float(np.percentile(z_values, 1)) - 0.04, origin[2] - 1.2)
-        upper = float(origin[2] - 0.15)
-        bins = np.arange(lower, upper + 0.0201, 0.02)
-        counts, edges = np.histogram(z_values, bins=bins)
-        if len(counts) < 9:
-            raise RuntimeError("LiDAR ground histogram is too short")
-        smoothed = np.convolve(counts, np.ones(5, dtype=np.int64), mode="same")
-        minimum = max(25, int(0.40 * float(np.max(smoothed))))
-        peak_indices = [
-            index
-            for index in range(2, len(smoothed) - 2)
-            if smoothed[index] >= minimum
-            and smoothed[index] >= smoothed[index - 2]
-            and smoothed[index] >= smoothed[index + 2]
-        ]
-        if not peak_indices:
-            raise RuntimeError("LiDAR ground histogram has no stable peak")
-        groups = [[peak_indices[0]]]
-        for index in peak_indices[1:]:
-            if float(edges[index] - edges[groups[-1][-1]]) <= 0.10:
-                groups[-1].append(index)
-            else:
-                groups.append([index])
-        floor_group = min(
-            groups, key=lambda group: float(np.mean([edges[index] for index in group]))
-        )
-        group_peak = max(floor_group, key=lambda index: int(smoothed[index]))
-        run_low = float(edges[group_peak]) - 0.045
-        run_high = float(edges[group_peak]) + 0.045
-        inliers = ground_candidates[
-            (ground_candidates[:, 2] >= run_low)
-            & (ground_candidates[:, 2] <= run_high)
-        ]
-        required_inliers = max(12, int(0.015 * len(points)))
-        if len(inliers) < required_inliers:
-            run_low = float(edges[group_peak]) - 0.08
-            run_high = float(edges[group_peak]) + 0.08
-            inliers = ground_candidates[
-                (ground_candidates[:, 2] >= run_low)
-                & (ground_candidates[:, 2] <= run_high)
-            ]
-        if len(inliers) < required_inliers:
-            raise RuntimeError("LiDAR ground fit has too few inliers")
-
-        design = np.column_stack(
-            (inliers[:, 0], inliers[:, 1], np.ones(len(inliers)))
-        )
-        slope_x, slope_y, intercept = np.linalg.lstsq(
-            design, inliers[:, 2], rcond=None
-        )[0]
-        normal_raw = np.array(
-            [-slope_x, -slope_y, 1.0], dtype=np.float64
-        )
-        normal_norm = float(np.linalg.norm(normal_raw))
-        normal = normal_raw / normal_norm
-        offset = -float(intercept) / normal_norm
-        ground_z = float(
-            np.median(
-                slope_x * inliers[:, 0]
-                + slope_y * inliers[:, 1]
-                + intercept
-            )
-        )
-        if abs(float(normal[2])) < 0.98:
-            normal = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-            ground_z = float(np.median(inliers[:, 2]))
-            offset = -ground_z
-        return (
-            normal,
-            offset,
-            {
-                "source": "lidar",
-                "z": round(ground_z, 4),
-                "normal": [round(float(value), 5) for value in normal],
-                "inliers": int(len(inliers)),
-                "cloud_points": int(len(points)),
-                "tf_latest": tf_latest,
-            },
-        )
-
-    def publish_result(self, result, image, header, republish=False):
+    def publish_result(self, result, image, header, republish=False, topdown=None, metadata=None):
         if not republish:
             self.status_pub.publish(
                 String(data=json.dumps(result, ensure_ascii=False))
             )
-            self.publish_topdown_result(result)
+            self.publish_topdown_result(result, image=topdown, metadata=metadata)
         if not result.get("ok"):
             return
 
@@ -2640,6 +3473,24 @@ def main():
         "--ground-cloud-topic", default="/LIO/clouds_lidar"
     )
     parser.add_argument(
+        "--mission-context-topic", default="/mission/context"
+    )
+    parser.add_argument(
+        "--cloud-history-seconds",
+        type=float,
+        default=5.0,
+        help="recent dual-LiDAR history used for local depth recovery",
+    )
+    parser.add_argument(
+        "--cloud-history-frames",
+        type=int,
+        default=60,
+        help=(
+            "maximum fused LiDAR messages retained in memory; "
+            "60 covers 5 s at the configured 10 Hz with headroom"
+        ),
+    )
+    parser.add_argument(
         "--distance-frame",
         default="base",
         help="robot-center frame used for the displayed target range",
@@ -2692,6 +3543,12 @@ def main():
         type=float,
         default=1.0,
         help="native Sport yaw rate used for approved in-place turns",
+    )
+    parser.add_argument(
+        "--inspect-yaw-rate",
+        type=float,
+        default=1.0,
+        help="native Sport yaw rate used for approved 360-degree inspection",
     )
     parser.add_argument(
         "--turn-command-rate",
@@ -2805,9 +3662,12 @@ def main():
         or args.min_camera_target_range <= 0.0
         or args.min_camera_target_range >= args.max_target_distance
         or not 0.5 <= args.turn_yaw_rate <= 1.2
+        or not 0.5 <= args.inspect_yaw_rate <= 1.2
         or not 10.0 <= args.turn_command_rate <= 300.0
         or args.turn_timeout <= 0.0
         or args.max_output_tokens < 16
+        or args.cloud_history_seconds <= 0.0
+        or args.cloud_history_frames < 2
     ):
         parser.error("target range settings are invalid")
     load_dotenv(args.env_file)

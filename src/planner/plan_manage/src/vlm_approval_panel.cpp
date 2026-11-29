@@ -3,6 +3,7 @@
 #include <sstream>
 
 #include <QDockWidget>
+#include <QHBoxLayout>
 #include <QMainWindow>
 #include <QPixmap>
 #include <QSizePolicy>
@@ -17,7 +18,7 @@ namespace scan_planner
 {
 
 VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
-: rviz_common::Panel(parent)
+: rviz_common::Panel(parent), profocus_(qEnvironmentVariableIntValue("SCAN_PROFOCUS") == 1)
 {
   auto * layout = new QVBoxLayout(this);
 
@@ -25,6 +26,33 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   // widget for internal command feedback, but do not duplicate it in the UI.
   status_label_ = new QLabel(this);
   status_label_->hide();
+
+  auto * mission_title = new QLabel(profocus_ ? "ProFocus" : "长程任务导航", this);
+  QFont mission_title_font = mission_title->font();
+  mission_title_font.setBold(true);
+  mission_title->setFont(mission_title_font);
+  layout->addWidget(mission_title);
+
+  instruction_edit_ = new QLineEdit(this);
+  instruction_edit_->setPlaceholderText(
+    "例如：找到办公室大门并出去");
+  layout->addWidget(instruction_edit_);
+
+  auto * mission_buttons = new QHBoxLayout();
+  start_mission_button_ = new QPushButton("启动任务", this);
+  stop_mission_button_ = new QPushButton("停止", this);
+  restart_mission_button_ = new QPushButton("重新开始", this);
+  mission_buttons->addWidget(start_mission_button_);
+  mission_buttons->addWidget(stop_mission_button_);
+  mission_buttons->addWidget(restart_mission_button_);
+  layout->addLayout(mission_buttons);
+
+  mission_label_ = new QLabel("任务空闲", this);
+  mission_label_->setWordWrap(true);
+  mission_label_->setStyleSheet(
+    "QLabel { color: #d8e2d5; background-color: #182019; "
+    "border: 1px solid #334433; padding: 5px; }");
+  layout->addWidget(mission_label_);
 
   auto * topdown_title = new QLabel("10 m 俯视导航", this);
   QFont section_font = topdown_title->font();
@@ -42,7 +70,7 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     "border: 1px solid #334433; }");
   layout->addWidget(topdown_label_, 1);
 
-  auto * stream_title = new QLabel("VLM 流式输出", this);
+  auto * stream_title = new QLabel(profocus_ ? "感知与决策依据" : "VLM 流式输出", this);
   stream_title->setFont(section_font);
   layout->addWidget(stream_title);
 
@@ -71,6 +99,11 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     "QPushButton { background-color: #4a4f52; color: white; "
     "font-weight: bold; padding: 8px; }");
   layout->addWidget(clear_memory_button_);
+  if (profocus_) {
+    reselect_button_->hide();
+    clear_memory_button_->hide();
+    stop_mission_button_->setEnabled(false);
+  }
   layout->addStretch();
 
   connect(approve_button_, &QPushButton::clicked,
@@ -79,6 +112,12 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
     this, &VlmApprovalPanel::requestReselect);
   connect(clear_memory_button_, &QPushButton::clicked,
     this, &VlmApprovalPanel::clearMemory);
+  connect(start_mission_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::startMission);
+  connect(stop_mission_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::stopMission);
+  connect(restart_mission_button_, &QPushButton::clicked,
+    this, &VlmApprovalPanel::restartMission);
 
   status_timer_ = new QTimer(this);
   status_timer_->setInterval(150);
@@ -109,12 +148,37 @@ void VlmApprovalPanel::onInitialize()
     approve_button_->setEnabled(false);
     reselect_button_->setEnabled(false);
     clear_memory_button_->setEnabled(false);
+    start_mission_button_->setEnabled(false);
+    stop_mission_button_->setEnabled(false);
+    restart_mission_button_->setEnabled(false);
     return;
   }
 
   auto node = ros_node->get_raw_node();
+  if (profocus_) {
+    rclcpp::QoS latched(1);
+    latched.transient_local().reliable();
+    mission_command_pub_ = node->create_publisher<std_msgs::msg::String>("/profocus/control", 10);
+    mission_status_sub_ = node->create_subscription<std_msgs::msg::String>(
+      "/profocus/status", latched,
+      [this](std_msgs::msg::String::ConstSharedPtr message) {
+        std::lock_guard<std::mutex> guard(status_mutex_);
+        latest_mission_status_ = message->data;
+      });
+    topdown_sub_ = node->create_subscription<sensor_msgs::msg::Image>(
+      "/profocus/topdown", latched,
+      [this](sensor_msgs::msg::Image::ConstSharedPtr message) {topdownCallback(message);});
+    stream_sub_ = node->create_subscription<std_msgs::msg::String>(
+      "/profocus/detail", 10,
+      [this](std_msgs::msg::String::ConstSharedPtr message) {streamCallback(message);});
+    return;
+  }
   command_pub_ = node->create_publisher<std_msgs::msg::String>(
     "/go2/vlm_approval", 10);
+  mission_command_pub_ = node->create_publisher<std_msgs::msg::String>(
+    "/mission/control", 10);
+  mission_approval_pub_ = node->create_publisher<std_msgs::msg::String>(
+    "/go2/mission_approval", 10);
   rclcpp::QoS status_qos(1);
   status_qos.transient_local().reliable();
   status_sub_ = node->create_subscription<std_msgs::msg::String>(
@@ -122,6 +186,12 @@ void VlmApprovalPanel::onInitialize()
     [this](std_msgs::msg::String::ConstSharedPtr message) {
       std::lock_guard<std::mutex> guard(status_mutex_);
       latest_status_ = message->data;
+    });
+  mission_status_sub_ = node->create_subscription<std_msgs::msg::String>(
+    "/mission/status", status_qos,
+    [this](std_msgs::msg::String::ConstSharedPtr message) {
+      std::lock_guard<std::mutex> guard(status_mutex_);
+      latest_mission_status_ = message->data;
     });
 
   rclcpp::QoS image_qos(1);
@@ -270,14 +340,88 @@ void VlmApprovalPanel::publishCommand(const std::string & command)
   command_pub_->publish(message);
 }
 
+void VlmApprovalPanel::publishMissionCommand(const Json::Value & command)
+{
+  if (!mission_command_pub_) {
+    status_label_->setText("错误：任务控制发布器未初始化。");
+    return;
+  }
+  Json::StreamWriterBuilder builder;
+  builder["indentation"] = "";
+  std_msgs::msg::String message;
+  message.data = Json::writeString(builder, command);
+  mission_command_pub_->publish(message);
+}
+
+void VlmApprovalPanel::startMission()
+{
+  const QString instruction = instruction_edit_->text().trimmed();
+  if (instruction.isEmpty()) {
+    mission_label_->setText("请输入任务目标。");
+    return;
+  }
+  Json::Value command;
+  command["command"] = "start";
+  command["instruction"] = instruction.toStdString();
+  publishMissionCommand(command);
+}
+
+void VlmApprovalPanel::stopMission()
+{
+  Json::Value command;
+  command["command"] = "stop";
+  command["reason"] = "操作员在 RViz 停止任务";
+  publishMissionCommand(command);
+}
+
+void VlmApprovalPanel::restartMission()
+{
+  const QString instruction = instruction_edit_->text().trimmed();
+  if (instruction.isEmpty()) {
+    mission_label_->setText("请输入任务目标。");
+    return;
+  }
+  Json::Value command;
+  command["command"] = "restart";
+  command["instruction"] = instruction.toStdString();
+  publishMissionCommand(command);
+}
+
 void VlmApprovalPanel::approveGoal()
 {
   if (!approve_button_->isEnabled()) {
     status_label_->setText("当前没有待批准的 VLM 落点。");
     return;
   }
-  publishCommand("approve");
-  status_label_->setText("已提交批准，等待 VLM 节点发送 SCAN 目标。");
+  if (profocus_) {
+    Json::Value approval;
+    approval["command"] = "approve";
+    approval["candidate_id"] = mission_candidate_id_;
+    publishMissionCommand(approval);
+    approve_button_->setEnabled(false);
+    return;
+  }
+  if (approve_mission_backtrack_) {
+    if (!mission_approval_pub_) {
+      return;
+    }
+    std_msgs::msg::String message;
+    message.data = "approve";
+    mission_approval_pub_->publish(message);
+    status_label_->setText("已批准回退目标。");
+    return;
+  }
+  if (mission_candidate_id_.empty()) {
+    publishCommand("approve");
+  } else {
+    Json::Value approval;
+    approval["command"] = "approve";
+    approval["candidate_id"] = mission_candidate_id_;
+    Json::StreamWriterBuilder builder;
+    builder["indentation"] = "";
+    publishCommand(Json::writeString(builder, approval));
+  }
+  status_label_->setText("已提交批准。");
 }
 
 void VlmApprovalPanel::requestReselect()
@@ -292,46 +436,181 @@ void VlmApprovalPanel::clearMemory()
   status_label_->setText("已请求清空 VLM 记忆。");
 }
 
+void VlmApprovalPanel::refreshProFocus(const Json::Value & status)
+{
+  const auto phase = status.get("phase", "IDLE").asString();
+  const bool active = phase != "IDLE" && phase != "TARGET_FOUND" &&
+    phase != "ABORTED" && phase != "EXPLORATION_EXHAUSTED";
+  mission_label_->setText(QString::fromStdString(status.get("reason", "等待 ProFocus").asString()));
+  start_mission_button_->setEnabled(!active);
+  restart_mission_button_->setEnabled(!active);
+  stop_mission_button_->setEnabled(active && phase != "STOPPING");
+  mission_candidate_id_ = status["candidate"].get("candidate_id", "").asString();
+  const auto action = status["candidate"].get("control_mode", "").asString();
+  approve_button_->setEnabled(status.get("approval_required", false).asBool());
+  if (phase != "WAIT_APPROVAL") {
+    approve_button_->setText("等待待批动作");
+  } else if (action == "turn") {
+    approve_button_->setText("批准 Go2 原地转向");
+  } else if (action == "backtrack") {
+    approve_button_->setText("批准回退一段");
+  } else if (action == "confirm") {
+    approve_button_->setText("确认任务终点");
+  } else {
+    approve_button_->setText("批准 SCAN 前往路点");
+  }
+}
+
 void VlmApprovalPanel::refreshStatus()
 {
   refreshMedia();
+  std::string mission_status;
   std::string status;
   {
     std::lock_guard<std::mutex> guard(status_mutex_);
+    mission_status = latest_mission_status_;
     status = latest_status_;
   }
-  if (status.empty()) {
+
+  Json::Value mission_root;
+  Json::CharReaderBuilder mission_builder;
+  std::string mission_errors;
+  std::istringstream mission_stream(mission_status);
+  const bool has_mission = !mission_status.empty() &&
+    Json::parseFromStream(
+      mission_builder, mission_stream, &mission_root, &mission_errors);
+  if (profocus_) {
+    if (has_mission) {
+      refreshProFocus(mission_root);
+    }
     return;
+  }
+  bool mission_approval = false;
+  bool mission_has_instruction = false;
+  std::string approval_owner;
+  std::string mission_phase;
+  std::string mission_reason;
+  std::string mission_control_mode;
+  mission_candidate_id_.clear();
+  if (has_mission) {
+    mission_phase = mission_root.get("phase", "").asString();
+    mission_reason = mission_root.get("reason", "").asString();
+    mission_has_instruction = !mission_root.get("instruction", "").asString().empty();
+    if (!mission_root.get("ok", true).asBool()) {
+      mission_reason = mission_root.get("error", mission_reason).asString();
+    }
+    approval_owner = mission_root.get("approval_owner", "").asString();
+    mission_approval = mission_root.get("approval_required", false).asBool();
+    if (mission_root.isMember("candidate") &&
+      mission_root["candidate"].isObject())
+    {
+      mission_control_mode = mission_root["candidate"]
+        .get("control_mode", "").asString();
+      mission_candidate_id_ = mission_root["candidate"]
+        .get("candidate_id", "").asString();
+    }
+    const int stop_count = mission_root.get("stop_count", 0).asInt();
+    QString phase = QString::fromStdString(mission_phase);
+    if (phase == "IDLE") {
+      phase = "空闲";
+    } else if (phase == "OBSERVE") {
+      phase = "观察环境";
+    } else if (phase == "WAIT_APPROVAL" ||
+      phase == "INSPECT_APPROVAL" || phase == "BACKTRACK_APPROVAL")
+    {
+      phase = "等待审批";
+    } else if (phase == "MOVING" || phase == "BACKTRACKING") {
+      phase = "前往目标";
+    } else if (phase == "TURNING" || phase == "INSPECTING") {
+      phase = "原地转向";
+    } else if (phase == "JUNCTION_DECISION") {
+      phase = "路口判断";
+    } else if (phase == "TARGET_PENDING") {
+      phase = "目标待确认";
+    } else if (phase == "TARGET_FOUND") {
+      phase = "任务完成";
+    } else if (phase == "EXPLORATION_EXHAUSTED") {
+      phase = "探索结束";
+    } else if (phase == "ABORTED") {
+      phase = "已停止";
+    } else if (phase == "STOPPING") {
+      phase = "停止中";
+    }
+    mission_label_->setText(
+      QString("%1 | 停靠 %2 次 | %3")
+      .arg(phase)
+      .arg(stop_count)
+      .arg(QString::fromStdString(mission_reason)));
+
+    const bool active = !(
+      mission_phase == "IDLE" ||
+      mission_phase == "TARGET_FOUND" ||
+      mission_phase == "EXPLORATION_EXHAUSTED" ||
+      mission_phase == "ABORTED");
+    start_mission_button_->setEnabled(!active);
+    stop_mission_button_->setEnabled(active);
+    restart_mission_button_->setEnabled(!active);
+    clear_memory_button_->setEnabled(!active);
+    reselect_button_->setEnabled(
+      !mission_has_instruction || (active && (
+      mission_phase == "OBSERVE" || mission_phase == "WAIT_APPROVAL" ||
+      mission_phase == "TARGET_PENDING" || mission_phase == "INSPECT_APPROVAL" ||
+      mission_phase == "JUNCTION_DECISION")));
   }
 
   Json::Value root;
   Json::CharReaderBuilder builder;
   std::string errors;
   std::istringstream stream(status);
-  if (!Json::parseFromStream(builder, stream, &root, &errors)) {
-    approve_button_->setEnabled(false);
-    status_label_->setText(QString::fromStdString(status));
-    return;
-  }
+  const bool has_vlm =
+    !status.empty() &&
+    Json::parseFromStream(builder, stream, &root, &errors);
 
-  const bool approval_required =
-    root.get("approval_required", false).asBool();
+  const bool vlm_approval =
+    has_vlm && root.get("approval_required", false).asBool();
+  const bool matching_vlm_candidate = vlm_approval && !mission_candidate_id_.empty() &&
+    root.get("candidate_id", "").asString() == mission_candidate_id_;
+  const bool approval_required = mission_has_instruction ?
+    (mission_approval && (approval_owner == "mission" || matching_vlm_candidate)) :
+    vlm_approval;
   const QString action = QString::fromStdString(
-    root.get("recommended_action", "").asString());
+    has_vlm ? root.get("recommended_action", "").asString() : "");
   const float heading_delta_deg =
-    root.get("heading_delta_deg", 0.0).asFloat();
+    has_vlm ? root.get("heading_delta_deg", 0.0).asFloat() : 0.0;
   const bool sport_turn =
-    root.get("control_mode", "").asString() == "sport_turn";
+    has_vlm && root.get("control_mode", "").asString() == "sport_turn";
   const bool turn_executing =
-    root.get("turn_executing", false).asBool();
+    has_vlm && root.get("turn_executing", false).asBool();
+  approve_mission_backtrack_ =
+    mission_approval && approval_owner == "mission";
   approve_button_->setEnabled(approval_required);
-  if (turn_executing) {
+  if (mission_approval && mission_phase == "BACKTRACK_APPROVAL") {
+    approve_button_->setText("批准回退到已记录路口");
+  } else if (mission_approval && mission_phase == "TARGET_PENDING") {
+    approve_button_->setText("确认这就是任务目标");
+  } else if (mission_approval &&
+    (mission_phase == "INSPECT_APPROVAL" ||
+    mission_control_mode == "inspect_360"))
+  {
+    approve_button_->setText("批准 360 度环视");
+  } else if (mission_approval &&
+    mission_control_mode == "junction_branch")
+  {
+    approve_button_->setText("批准分支转向");
+  } else if (turn_executing) {
     approve_button_->setText("正在原地转向...");
   } else if (sport_turn) {
     approve_button_->setText("批准原地转向并重新选路");
-  } else {
+  } else if (approval_required) {
     approve_button_->setText("批准该落点并发送到 SCAN");
+  } else {
+    approve_button_->setText("等待 VLM 生成候选");
   }
+
+  if (!has_vlm) {
+    return;
+  }
+
   std::ostringstream display;
   if (root.get("preliminary", false).asBool()) {
     display << "VLM 落点已读出并显示，后台正在完成校验。\n";
@@ -352,7 +631,7 @@ void VlmApprovalPanel::refreshStatus()
       }
       display << "]";
     }
-  } else if (approval_required) {
+  } else if (vlm_approval) {
     display << "等待审批，狗保持停止。\n";
     if (!action.isEmpty()) {
       display << "动作: " << action.toStdString();

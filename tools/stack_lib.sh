@@ -3,8 +3,27 @@
 
 # Keep the Wi-Fi address in one place. Override GO2_HOST for an SSH alias and
 # GO2_WIFI_HOST when the workstation uses the robot's direct hotspot instead.
-GO2_WIFI_HOST=${GO2_WIFI_HOST:-192.168.77.2}
+export GO2_WIFI_HOST=${GO2_WIFI_HOST:-192.168.77.2}
 GO2_HOST=${GO2_HOST:-unitree@$GO2_WIFI_HOST}
+
+start_llama_tunnel() {
+  local log_dir=$1
+  local host=${SCAN_LLAMA_SSH_HOST:-AnyaCoder@10.126.62.90}
+  local local_port=${SCAN_LLAMA_LOCAL_PORT:-8001}
+  local remote_port=${SCAN_LLAMA_REMOTE_PORT:-8001}
+  local health=${SCAN_LLAMA_HEALTH_URL:-http://127.0.0.1:$local_port/health}
+  curl -fsS --noproxy '*' --max-time 3 "$health" >/dev/null 2>&1 && return 0
+  mkdir -p "$log_dir"
+  setsid -f ssh -o BatchMode=yes -o ConnectTimeout=5 -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=20 -o ServerAliveCountMax=3 -N \
+    -L "$local_port:127.0.0.1:$remote_port" "$host" \
+    >"$log_dir/llama_cpp_tunnel.log" 2>&1 </dev/null
+  for _ in 1 2 3 4 5; do
+    curl -fsS --noproxy '*' --max-time 3 "$health" >/dev/null 2>&1 && return 0
+    sleep 1
+  done
+  return 1
+}
 
 wait_local_topic() {
   local topic=$1
@@ -111,8 +130,9 @@ front_camera_start() {
 
   if ! front_camera_relay_running; then
     printf '启动工作站前置相机...\n'
+    local camera_no_proxy="${no_proxy:-${NO_PROXY:-}},$GO2_WIFI_HOST"
     setsid -f bash -c \
-      "cd $(printf '%q' "$local_ws") && exec $(printf '%q' "$python") $(printf '%q' "$tools_dir/front_camera_relay.py") --url $(printf '%q' "$CAMERA_URL") --fps $(printf '%q' "$CAMERA_FPS") --topic $(printf '%q' "$CAMERA_COMPRESSED_TOPIC")" \
+      "cd $(printf '%q' "$local_ws") && exec env no_proxy=$(printf '%q' "$camera_no_proxy") $(printf '%q' "$python") $(printf '%q' "$tools_dir/front_camera_relay.py") --url $(printf '%q' "$CAMERA_URL") --fps $(printf '%q' "$CAMERA_FPS") --topic $(printf '%q' "$CAMERA_COMPRESSED_TOPIC")" \
       >"$log_dir/camera.log" 2>&1 </dev/null
   fi
 }

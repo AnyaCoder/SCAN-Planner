@@ -10,6 +10,7 @@ LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_DDS_CONFIG=${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
 PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 SCRIPT=${SCAN_VLM_PIXEL_SCRIPT:-$LOCAL_WS/src/planner/plan_manage/scripts/vlm_pixel_shadow.py}
+MISSION_SCRIPT=${SCAN_MISSION_SCRIPT:-$LOCAL_WS/src/planner/plan_manage/scripts/mission_manager.py}
 ROLLING_TOPDOWN_SCRIPT=${SCAN_ROLLING_TOPDOWN_SCRIPT:-$LOCAL_WS/debug/tools/start_rolling_topdown.sh}
 INTERVAL=${SCAN_VLM_PIXEL_INTERVAL:-8}
 MAX_DISTANCE=${SCAN_VLM_PIXEL_MAX_DISTANCE:-4.5}
@@ -17,15 +18,13 @@ MAX_OUTPUT_TOKENS=${SCAN_VLM_MAX_OUTPUT_TOKENS:-128}
 DRIVE=${SCAN_VLM_DRIVE:-1}
 TURN_SCRIPT=${SCAN_VLM_TURN_SCRIPT:-$LOCAL_WS/tools/run_sport_turn.sh}
 TURN_YAW_RATE=${SCAN_VLM_TURN_YAW_RATE:-1.0}
+INSPECT_YAW_RATE=${SCAN_VLM_INSPECT_YAW_RATE:-1.0}
 TURN_COMMAND_RATE=${SCAN_VLM_TURN_COMMAND_RATE:-100}
 TURN_TIMEOUT=${SCAN_VLM_TURN_TIMEOUT:-30}
+MISSION_ENABLE=${SCAN_MISSION_ENABLE:-1}
 API_BACKEND=${SCAN_VLM_API_BACKEND:-llama_cpp}
 API_URL=${SCAN_VLM_API_URL:-}
 API_MODEL=${SCAN_VLM_MODEL:-}
-LLAMA_SSH_HOST=${SCAN_LLAMA_SSH_HOST:-AnyaCoder@10.126.62.90}
-LLAMA_LOCAL_PORT=${SCAN_LLAMA_LOCAL_PORT:-8001}
-LLAMA_REMOTE_PORT=${SCAN_LLAMA_REMOTE_PORT:-8001}
-LLAMA_HEALTH_URL=${SCAN_LLAMA_HEALTH_URL:-http://127.0.0.1:$LLAMA_LOCAL_PORT/health}
 
 die() {
   printf '错误: %s\n' "$*" >&2
@@ -33,37 +32,19 @@ die() {
 }
 
 [[ -f "$SCRIPT" ]] || die "缺少 VLM 像素影子节点: $SCRIPT"
+if [[ "$MISSION_ENABLE" != "0" && "$DRIVE" != "0" ]]; then
+  [[ -f "$MISSION_SCRIPT" ]] || die "缺少 Mission Manager: $MISSION_SCRIPT"
+else
+  MISSION_ENABLE=0
+fi
 [[ -f "$LOCAL_DDS_CONFIG" ]] || die "缺少 DDS 配置: $LOCAL_DDS_CONFIG"
 mkdir -p "$LOCAL_LOG_DIR"
 
-llama_health() {
-  curl -fsS --max-time 3 "$LLAMA_HEALTH_URL" >/dev/null 2>&1
-}
-
 case "$API_BACKEND" in
   llama_cpp)
-    API_URL=${SCAN_VLM_API_URL:-http://127.0.0.1:8001/v1/chat/completions}
+    API_URL=${SCAN_VLM_API_URL:-http://127.0.0.1:${SCAN_LLAMA_LOCAL_PORT:-8001}/v1/chat/completions}
     API_MODEL=${SCAN_VLM_MODEL:-unsloth/Qwen3.5-27B-GGUF}
-    if ! llama_health; then
-      ssh -o ConnectTimeout=5 -o BatchMode=yes "$LLAMA_SSH_HOST" true || \
-        die "无法 SSH 连接 llama.cpp 主机 $LLAMA_SSH_HOST"
-      stop_local_pgids "llama.cpp SSH tunnel" \
-        "ssh .* -L $LLAMA_LOCAL_PORT:127\\.0\\.0\\.1:$LLAMA_REMOTE_PORT $LLAMA_SSH_HOST" \
-        quiet
-      setsid -f ssh \
-        -o BatchMode=yes \
-        -o ExitOnForwardFailure=yes \
-        -o ServerAliveInterval=20 \
-        -o ServerAliveCountMax=3 \
-        -N -L "$LLAMA_LOCAL_PORT:127.0.0.1:$LLAMA_REMOTE_PORT" \
-        "$LLAMA_SSH_HOST" \
-        >"$LOCAL_LOG_DIR/llama_cpp_tunnel.log" 2>&1 </dev/null
-      for _ in 1 2 3 4 5; do
-        llama_health && break
-        sleep 1
-      done
-      llama_health || die "llama.cpp SSH 隧道未就绪"
-    fi
+    start_llama_tunnel "$LOCAL_LOG_DIR" || die "llama.cpp 服务未就绪"
     export VLM_API_KEY=local-llama-cpp
     ;;
   remote)
@@ -97,6 +78,7 @@ export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
 "$ROLLING_TOPDOWN_SCRIPT"
 
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py' quiet
+stop_local_pgids "Mission Manager" 'mission_manager\.py' quiet
 launcher=(
   "$PYTHON_EXECUTABLE"
   "$SCRIPT"
@@ -107,6 +89,7 @@ launcher=(
   --model "$API_MODEL"
   --turn-script "$TURN_SCRIPT"
   --turn-yaw-rate "$TURN_YAW_RATE"
+  --inspect-yaw-rate "$INSPECT_YAW_RATE"
   --turn-command-rate "$TURN_COMMAND_RATE"
   --turn-timeout "$TURN_TIMEOUT"
 )
@@ -129,6 +112,25 @@ pgrep -f 'vlm_pixel_shadow\.py' >/dev/null 2>&1 || {
   tail -n 80 "$LOCAL_LOG_DIR/vlm_pixel_shadow.log" >&2 2>/dev/null || true
   die "VLM 像素影子节点未启动"
 }
+
+if [[ "$MISSION_ENABLE" != "0" ]]; then
+  mission_launcher=(
+    "$PYTHON_EXECUTABLE"
+    "$MISSION_SCRIPT"
+    --vlm-status-topic "/vlm_pixel_shadow/status"
+    --scan-status-topic "/planning/navigation_status"
+    --vlm-approval-topic "/go2/vlm_approval"
+  )
+  mission_command=$(printf '%q ' "${mission_launcher[@]}")
+  setsid -f bash -c \
+    "exec $mission_command" \
+    >"$LOCAL_LOG_DIR/mission_manager.log" 2>&1 </dev/null
+  sleep 1
+  pgrep -f 'mission_manager\.py' >/dev/null 2>&1 || {
+    tail -n 80 "$LOCAL_LOG_DIR/mission_manager.log" >&2 2>/dev/null || true
+    die "Mission Manager 未启动"
+  }
+fi
 if [[ "$DRIVE" == "0" ]]; then
   printf 'VLM 像素节点已启动（不发布运动目标）\n'
 else
@@ -138,3 +140,6 @@ printf '模型后端: %s (%s, %s)\n' "$API_BACKEND" "$API_MODEL" "$API_URL"
 printf '地图标记: /vlm_pixel_shadow\n'
 printf '像素标注图: /go2/front_camera/vlm_point_overlay\n'
 printf '日志: %s/vlm_pixel_shadow.log\n' "$LOCAL_LOG_DIR"
+if [[ "$MISSION_ENABLE" != "0" ]]; then
+  printf '任务编排: /mission/control，日志: %s/mission_manager.log\n' "$LOCAL_LOG_DIR"
+fi

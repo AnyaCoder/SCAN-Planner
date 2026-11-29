@@ -81,6 +81,7 @@ printf '停止工作站 Publish Point 记录器...\n'
 stop_local_pgids "Publish Point recorder" 'clicked_waypoint_recorder\.py'
 
 printf '停止工作站 TCP 状态桥...\n'
+stop_local_pgids "ProFocus" 'python(3(\.[0-9]+)?)? .*profocus\.node( |$)'
 stop_local_pgids "Wi-Fi TCP client" 'scan_wifi_bridge\.py --client'
 
 printf '停止工作站 YOLO 叠框...\n'
@@ -93,6 +94,7 @@ printf '停止工作站语义分割...\n'
 "$SCRIPT_DIR/stop_semantic_scene.sh"
 
 printf '停止工作站 VLM 节点...\n'
+stop_local_pgids "Mission Manager" 'mission_manager\.py'
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py'
 stop_local_pgids "llama.cpp SSH tunnel" \
   'ssh .* -L 8001:127\.0\.0\.1:8001 AnyaCoder@10\.126\.62\.90'
@@ -105,6 +107,7 @@ fi
 
 # 先从可视化开始，再按依赖顺序停止规划、bridge、LIO 和雷达驱动。
 remote_stop_group "YOLO detection server" 'detection_http\.py'
+remote_stop_group "Monocular depth" 'mono_depth_server\.py'
 remote_stop_group "YOLO detector" '[y]olo_trt'
 remote_stop_group "RViz (Go2)" \
   'rviz2 .*default.*\.rviz|ros2 launch scan_planner rviz\.launch\.py'
