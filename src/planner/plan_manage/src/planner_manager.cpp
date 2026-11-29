@@ -45,6 +45,15 @@ namespace scan_planner
 
   SCANPlannerManager::~SCANPlannerManager() { std::cout << "des manager" << std::endl; }
 
+  std::vector<Eigen::Vector3d> SCANPlannerManager::searchLocalGridPath(
+      const Eigen::Vector3d &start, const Eigen::Vector3d &target)
+  {
+    auto &search = *bspline_optimizer_rebound_->a_star_;
+    if (search.AstarSearch(grid_map_->getResolution(), start, target) != ASTAR_RET::SUCCESS)
+      return {};
+    return search.getPath();
+  }
+
   void SCANPlannerManager::initPlanModules(rclcpp::Node *node, PlanningVisualization::Ptr vis)
   {
     node_ = node;

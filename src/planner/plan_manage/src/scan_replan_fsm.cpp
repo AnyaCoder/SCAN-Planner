@@ -2,6 +2,7 @@
 #include <plan_manage/scan_replan_fsm.h>
 #include <array>
 #include <cmath>
+#include <sstream>
 #include <stdexcept>
 
 namespace
@@ -19,6 +20,36 @@ namespace
         "INIT", "WAIT_TARGET", "GEN_NEW_TRAJ", "REPLAN_TRAJ",
         "EXEC_TRAJ", "EMERGENCY_STOP", "RECOVERY_BACKUP"};
     return state >= 0 && state < static_cast<int>(names.size()) ? names[state] : "UNKNOWN";
+  }
+
+  std::string escapeJson(const std::string &text)
+  {
+    std::ostringstream escaped;
+    for (char value : text)
+    {
+      switch (value)
+      {
+      case '\\':
+        escaped << "\\\\";
+        break;
+      case '"':
+        escaped << "\\\"";
+        break;
+      case '\n':
+        escaped << "\\n";
+        break;
+      case '\r':
+        escaped << "\\r";
+        break;
+      case '\t':
+        escaped << "\\t";
+        break;
+      default:
+        escaped << value;
+        break;
+      }
+    }
+    return escaped.str();
   }
 } // namespace
 
@@ -107,6 +138,23 @@ namespace scan_planner
     data_disp_pub_ = node_->create_publisher<scan_planner_msgs::msg::DataDisp>("planning/data_display", 100);
     recovery_backup_pub_ =
         node_->create_publisher<std_msgs::msg::Float32>("planning/recovery_backup", 10);
+    navigation_status_pub_ = node_->create_publisher<std_msgs::msg::String>(
+        "planning/navigation_status", rclcpp::QoS(10).reliable().transient_local());
+    mission_goal_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
+        "planning/mission_goal", 10,
+        [this](geometry_msgs::msg::PoseStamped::ConstSharedPtr msg) { acceptNavigationGoal(msg, true); });
+    navigation_command_sub_ = node_->create_subscription<std_msgs::msg::String>(
+        "planning/navigation_command", 10,
+        [this](std_msgs::msg::String::ConstSharedPtr msg) { navigationCommandCallback(msg); });
+    turn_cloud_sub_ = node_->create_subscription<sensor_msgs::msg::PointCloud2>(
+        "cloud", rclcpp::SensorDataQoS(),
+        [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
+          if (msg->width > 0 && msg->height > 0) last_cloud_at_ = node_->now();
+        });
+    turn_check_pub_ = node_->create_publisher<std_msgs::msg::String>("planning/turn_check_result", 10);
+    candidates_pub_ = node_->create_publisher<std_msgs::msg::String>("planning/candidates", 10);
+    execute_turn_pub_ = node_->create_publisher<std_msgs::msg::Float64>("planning/execute_turn", 10);
+    cancel_execution_pub_ = node_->create_publisher<std_msgs::msg::Bool>("planning/cancel_execution", 10);
     self_inflation_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>(
         "self_inflation", rclcpp::QoS(1).reliable().transient_local());
 
@@ -153,14 +201,41 @@ namespace scan_planner
 
   void SCANReplanFSM::rvizGoalCallback(geometry_msgs::msg::PoseStamped::ConstSharedPtr msg)
   {
+    acceptNavigationGoal(msg, false);
+  }
+
+  void SCANReplanFSM::acceptNavigationGoal(
+    const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg, bool mission)
+  {
     if (!msg)
       return;
 
+    if (mission_goal_)
+      return;
+
+    const auto &stamp = msg->header.stamp;
+    if (mission && (navi_mode_ != MANUAL_TARGET || have_target_ ||
+        (exec_state_ != INIT && exec_state_ != WAIT_TARGET)))
+    {
+      const auto previous_id = navigation_goal_id_;
+      navigation_goal_id_ = std::to_string(stamp.sec) + ":" + std::to_string(stamp.nanosec);
+      publishNavigationStatus("plan_rejected", "SCAN is already executing a goal");
+      navigation_goal_id_ = previous_id;
+      return;
+    }
+    navigation_goal_id_ = std::to_string(stamp.sec) + ":" + std::to_string(stamp.nanosec);
+    navigation_requested_xy_ << msg->pose.position.x, msg->pose.position.y;
     if (!have_odom_)
     {
       RCLCPP_WARN(node_->get_logger(), "Ignore RViz goal before receiving initial body pose");
+      publishNavigationStatus("plan_rejected", "No initial body pose");
+      navigation_goal_id_.clear();
       return;
     }
+
+    mission_goal_ = mission;
+    if (mission)
+      mission_lease_until_ = node_->now() + rclcpp::Duration::from_seconds(3.0);
 
     auto goal = *msg;
     goal.pose.position.z = odom_pos_(2);
@@ -211,6 +286,9 @@ namespace scan_planner
       end_vel_.setZero();
       have_target_ = true;
       have_new_target_ = true;
+      publishNavigationStatus(
+          "goal_accepted",
+          "SCAN accepted a collision-adjusted trajectory to the target");
 
       /*** FSM ***/
       if (exec_state_ == WAIT_TARGET)
@@ -223,6 +301,11 @@ namespace scan_planner
     }
     else
     {
+      publishNavigationStatus(
+          "plan_rejected",
+          "Unable to generate a collision-free global trajectory");
+      mission_goal_ = false;
+      navigation_goal_id_.clear();
       RCLCPP_ERROR(node_->get_logger(), "Unable to generate global trajectory");
     }
   }
@@ -436,6 +519,7 @@ namespace scan_planner
     odom_orient_.z() = msg->pose.pose.orientation.z;
 
     have_odom_ = true;
+    last_odom_at_ = node_->now();
     publishSelfInflationMarker();
     if (navi_mode_ == NAVI_MODE::PRESET_TARGET && !preset_started_)
     {
@@ -538,6 +622,13 @@ namespace scan_planner
 
     int pre_s = int(exec_state_);
     exec_state_ = new_state;
+    if (new_state == FSM_EXEC_STATE::EMERGENCY_STOP &&
+        pre_s != int(FSM_EXEC_STATE::EMERGENCY_STOP))
+    {
+      publishNavigationStatus(
+          "emergency_stop",
+          "SCAN entered emergency stop");
+    }
     cout << "[" + pos_call + "]: from " + fsmStateName(pre_s) + " to " +
                 fsmStateName(int(new_state))
          << endl;
@@ -555,6 +646,24 @@ namespace scan_planner
 
   void SCANReplanFSM::execFSMCallback()
   {
+    if (mission_goal_ && node_->now() >= mission_lease_until_)
+    {
+      cancelMissionGoal("Mission connection lease expired");
+      return;
+    }
+    if (mission_turn_)
+    {
+      const auto now = node_->now();
+      const double error = std::remainder(mission_yaw_ - getOdomYaw(), 2.0 * M_PI);
+      const auto blocked = turnBlocked(error);
+      if (!blocked.empty() || now >= turn_deadline_)
+        finishMissionTurn("plan_failed", blocked.empty() ? "Turn timed out" : blocked);
+      else if (std::abs(error) > 0.05)
+        turn_aligned_since_ = now;
+      else if (now - turn_aligned_since_ >= rclcpp::Duration::from_seconds(0.4))
+        finishMissionTurn("goal_reached", "Reached requested heading");
+      return;
+    }
     updateLocalTrajTimeFreeze();
 
     static int fsm_num = 0;
@@ -633,6 +742,15 @@ namespace scan_planner
 
     case REPLAN_TRAJ:
     {
+      // The trajectory optimizer cannot generate a segment shorter than 0.2 m.
+      if (mission_goal_ && withinNavigationGoalTolerance() &&
+          (end_pt_ - odom_pos_).norm() < 0.2 && odom_vel_.norm() < 0.1)
+      {
+        finishNavigationGoal();
+        replan_fail_count_ = 0;
+        changeFSMExecState(WAIT_TARGET, "MISSION");
+        return;
+      }
       if (node_->now().seconds() < next_replan_attempt_sec_)
         break;
 
@@ -701,6 +819,8 @@ namespace scan_planner
         }
 
         have_target_ = false;
+        if (!navigation_goal_id_.empty())
+          finishNavigationGoal();
 
         changeFSMExecState(WAIT_TARGET, "FSM");
         return;
@@ -740,6 +860,12 @@ namespace scan_planner
           need_hover_stop_ = false;
           have_target_ = false;
           trigger_ = false;
+          if (!navigation_goal_id_.empty())
+          {
+            publishNavigationStatus("plan_failed", "SCAN stopped and released the goal");
+            navigation_goal_id_.clear();
+            mission_goal_ = false;
+          }
           changeFSMExecState(WAIT_TARGET, "EMERGENCY_EXIT");
         }
       }
@@ -788,7 +914,7 @@ namespace scan_planner
     if (exec_state_ == RECOVERY_BACKUP)
       return;
 
-    if (recovery_enable_ && replan_fail_count_ >= recovery_trigger_fail_count_ &&
+    if (!mission_goal_ && recovery_enable_ && replan_fail_count_ >= recovery_trigger_fail_count_ &&
         tryStartRecoveryBackup())
     {
       replan_fail_count_ = 0;
@@ -803,6 +929,157 @@ namespace scan_planner
       need_hover_stop_ = true;
       flag_escape_emergency_ = true;
       changeFSMExecState(EMERGENCY_STOP, "finishProcess");
+    }
+  }
+
+  void SCANReplanFSM::publishNavigationStatus(
+    const std::string & event,
+    const std::string & detail)
+  {
+    if (!navigation_status_pub_)
+      return;
+
+    std::ostringstream payload;
+    payload << "{\"event\":\"" << escapeJson(event)
+            << "\",\"detail\":\"" << escapeJson(detail)
+            << "\",\"goal_id\":\"" << navigation_goal_id_ << "\"}";
+    std_msgs::msg::String message;
+    message.data = payload.str();
+    navigation_status_pub_->publish(message);
+  }
+
+  bool SCANReplanFSM::withinNavigationGoalTolerance() const
+  {
+    return (navigation_requested_xy_ - odom_pos_.head<2>()).norm() <= 0.45;
+  }
+
+  void SCANReplanFSM::finishNavigationGoal()
+  {
+    if (mission_goal_)
+    {
+      std_msgs::msg::Bool cancel;
+      cancel.data = true;
+      cancel_execution_pub_->publish(cancel);
+    }
+    if (withinNavigationGoalTolerance())
+      publishNavigationStatus("goal_reached", "Robot reached the requested goal");
+    else
+      publishNavigationStatus("plan_failed", "Trajectory ended outside the goal tolerance");
+    have_target_ = false;
+    navigation_goal_id_.clear();
+    mission_goal_ = false;
+  }
+
+  void SCANReplanFSM::finishMissionTurn(const std::string &event, const std::string &detail)
+  {
+    std_msgs::msg::Bool cancel;
+    cancel.data = true;
+    cancel_execution_pub_->publish(cancel);
+    publishNavigationStatus(event, detail);
+    navigation_goal_id_.clear();
+    mission_turn_ = mission_goal_ = false;
+  }
+
+  void SCANReplanFSM::cancelMissionGoal(const std::string &reason)
+  {
+    if (mission_turn_)
+    {
+      finishMissionTurn("goal_cancelled", reason);
+      return;
+    }
+    std_msgs::msg::Bool cancel;
+    cancel.data = true;
+    cancel_execution_pub_->publish(cancel);
+    have_target_ = have_new_target_ = trigger_ = false;
+    go2_execution_frozen_ = need_hover_stop_ = false;
+    replan_fail_count_ = 0;
+    changeFSMExecState(WAIT_TARGET, "MISSION");
+    publishNavigationStatus("goal_cancelled", reason);
+    navigation_goal_id_.clear();
+    mission_goal_ = false;
+  }
+
+  std::string SCANReplanFSM::turnBlocked(double angle) const
+  {
+    const auto now = node_->now();
+    if (!have_odom_ || (now - last_odom_at_).seconds() > 0.5 ||
+        last_cloud_at_.nanoseconds() == 0 || (now - last_cloud_at_).seconds() > 0.5)
+      return "SCAN odometry or LiDAR is stale";
+    if (!odom_pos_.allFinite() || !odom_vel_.allFinite() ||
+        odom_vel_.head<2>().norm() > 0.06 || !std::isfinite(getOdomYaw()))
+      return "Robot pose is invalid or the robot is moving";
+    const int samples = std::max(1, static_cast<int>(std::ceil(std::abs(angle) / (M_PI / 36.0))));
+    const double yaw = getOdomYaw();
+    for (int i = 0; i <= samples; ++i)
+      if (planner_manager_->grid_map_->getInflateOccupancy(odom_pos_, yaw + angle * i / samples) != 0)
+        return "SCAN footprint intersects occupied voxels during turn";
+    return {};
+  }
+
+  void SCANReplanFSM::navigationCommandCallback(
+    const std_msgs::msg::String::ConstSharedPtr &msg)
+  {
+    std::istringstream input(msg->data);
+    std::string command;
+    input >> command;
+    if (command == "reachable_neighbors")
+    {
+      uint64_t request_id;
+      if (input >> request_id)
+        publishReachableNeighbors(request_id, input);
+    }
+    else if (command == "lease" || command == "cancel")
+    {
+      std::string goal_id;
+      input >> goal_id;
+      if (!mission_goal_ || goal_id != navigation_goal_id_)
+        return;
+      if (command == "lease")
+        mission_lease_until_ = node_->now() + rclcpp::Duration::from_seconds(3.0);
+      else
+        cancelMissionGoal("Mission requested a stop");
+    }
+    else if (command == "turn")
+    {
+      std::string goal_id;
+      double yaw;
+      if (!(input >> goal_id >> yaw) || !std::isfinite(yaw))
+        return;
+      const auto previous_id = navigation_goal_id_;
+      navigation_goal_id_ = goal_id;
+      const auto blocked = mission_goal_ || have_target_ || (exec_state_ != INIT && exec_state_ != WAIT_TARGET)
+          ? "SCAN is already executing a goal" : turnBlocked(std::remainder(yaw - getOdomYaw(), 2.0 * M_PI));
+      if (!blocked.empty())
+      {
+        publishNavigationStatus("plan_rejected", blocked);
+        navigation_goal_id_ = previous_id;
+        return;
+      }
+      const auto now = node_->now();
+      mission_yaw_ = std::remainder(yaw, 2.0 * M_PI);
+      mission_turn_ = mission_goal_ = true;
+      mission_lease_until_ = now + rclcpp::Duration::from_seconds(3.0);
+      turn_deadline_ = now + rclcpp::Duration::from_seconds(20.0);
+      turn_aligned_since_ = now;
+      std_msgs::msg::Float64 target;
+      target.data = mission_yaw_;
+      execute_turn_pub_->publish(target);
+      publishNavigationStatus("goal_accepted", "Executing requested heading");
+    }
+    else if (command == "check_turn")
+    {
+      uint64_t request_id;
+      double angle_deg;
+      if (!(input >> request_id >> angle_deg) || !std::isfinite(angle_deg) ||
+          std::abs(angle_deg) > 360.0)
+        return;
+      const auto reason = mission_goal_ || have_target_ || (exec_state_ != INIT && exec_state_ != WAIT_TARGET)
+          ? "SCAN is already executing a goal" : turnBlocked(angle_deg * M_PI / 180.0);
+      std_msgs::msg::String response;
+      response.data = "{\"request_id\":\"" + std::to_string(request_id) +
+          "\",\"ok\":" + (reason.empty() ? "true" : "false") +
+          ",\"reason\":\"" + reason + "\"}";
+      turn_check_pub_->publish(response);
     }
   }
 
@@ -856,6 +1133,9 @@ namespace scan_planner
     std_msgs::msg::Float32 command;
     command.data = static_cast<float>(chosen_distance);
     recovery_backup_pub_->publish(command);
+    publishNavigationStatus(
+        "recovery_backup",
+        "SCAN is backing up after repeated planning failures");
     RCLCPP_WARN(node_->get_logger(),
                 "Planning stuck; backing up %.2f m at %.2f m/s (attempt %d/%d)",
                 chosen_distance, recovery_speed_, recovery_attempts_, recovery_max_attempts_);

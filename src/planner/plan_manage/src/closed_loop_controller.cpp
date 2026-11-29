@@ -12,6 +12,7 @@
 #include <scan_planner_msgs/msg/bspline.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float32.hpp>
+#include <std_msgs/msg/float64.hpp>
 #if __has_include(<tf2_geometry_msgs/tf2_geometry_msgs.hpp>)
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
 #else
@@ -54,6 +55,26 @@ public:
     recovery_sub_ = create_subscription<std_msgs::msg::Float32>(
         "planning/recovery_backup", 10,
         std::bind(&ClosedLoopController::recoveryCallback, this, std::placeholders::_1));
+    cancel_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "planning/cancel_execution", 10,
+        [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+          if (msg->data)
+          {
+            cancelled_at_ = now();
+            receive_traj_ = recovery_active_ = false;
+            turn_active_ = false;
+            stop_hold_ticks_ = 10;
+            publishStop();
+            publishExecutionFrozen(false);
+          }
+        });
+    turn_sub_ = create_subscription<std_msgs::msg::Float64>(
+        "planning/execute_turn", 10,
+        [this](std_msgs::msg::Float64::ConstSharedPtr msg) {
+          receive_traj_ = recovery_active_ = false;
+          target_yaw_ = msg->data;
+          turn_active_ = true;
+        });
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
     execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
     recovery_done_pub_ = create_publisher<std_msgs::msg::Bool>("planning/recovery_done", 10);
@@ -126,6 +147,8 @@ private:
 
   void bsplineCallback(const scan_planner_msgs::msg::Bspline::ConstSharedPtr msg)
   {
+    if (rclcpp::Time(msg->start_time) <= cancelled_at_)
+      return;
     if (msg->pos_pts.empty() || msg->knots.empty() || msg->order <= 0)
     {
       RCLCPP_WARN(get_logger(), "Ignoring invalid B-spline");
@@ -146,6 +169,7 @@ private:
     last_update_time_ = now();
     receive_traj_ = true;
     recovery_active_ = false;
+    turn_active_ = false;
     stop_hold_ticks_ = 0;
     RCLCPP_INFO(get_logger(), "Received trajectory %lld, duration %.3fs",
                 static_cast<long long>(traj_id_), traj_duration_);
@@ -160,6 +184,13 @@ private:
 
   void cmdCallback()
   {
+    if (turn_active_)
+    {
+      const double error = std::remainder(target_yaw_ - odom_yaw_, 2.0 * M_PI);
+      publishStop(std::abs(error) <= 0.05 ? 0.0 :
+          std::copysign(std::max(0.5, kp_yaw_ * std::abs(error)), error));
+      return;
+    }
     if (recovery_active_)
     {
       if (now() >= recovery_end_time_)
@@ -231,10 +262,14 @@ private:
   rclcpp::Subscription<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr recovery_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cancel_sub_;
+  rclcpp::Subscription<std_msgs::msg::Float64>::SharedPtr turn_sub_;
   rclcpp::TimerBase::SharedPtr cmd_timer_;
   bool receive_traj_{false};
   bool have_odom_{false};
   bool recovery_active_{false};
+  bool turn_active_{false};
+  double target_yaw_{0.0};
   std::vector<UniformBspline> traj_;
   double traj_duration_{0.0};
   std::int64_t traj_id_{0};
@@ -244,6 +279,7 @@ private:
   int stop_hold_ticks_{0};
   rclcpp::Time recovery_end_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time last_update_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time cancelled_at_{0, 0, RCL_ROS_TIME};
   double time_forward_, heading_error_threshold_, kp_pos_, kp_yaw_;
   double max_vx_, max_vy_, max_vyaw_, finish_dist_;
   double recovery_speed_, recovery_max_distance_;

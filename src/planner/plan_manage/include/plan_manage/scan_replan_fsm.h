@@ -7,13 +7,17 @@
 #include <iostream>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
+#include <sensor_msgs/msg/point_cloud2.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/float32.hpp>
+#include <std_msgs/msg/float64.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <vector>
 #include <visualization_msgs/msg/marker.hpp>
 
 #include <bspline_opt/bspline_optimizer.h>
+#include <istream>
 #include <plan_env/grid_map.h>
 #include <scan_planner_msgs/msg/bspline.hpp>
 #include <scan_planner_msgs/msg/data_disp.hpp>
@@ -109,6 +113,31 @@ namespace scan_planner
     rclcpp::Publisher<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_pub_;
     rclcpp::Publisher<scan_planner_msgs::msg::DataDisp>::SharedPtr data_disp_pub_;
     rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr recovery_backup_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr navigation_status_pub_;
+    std::string navigation_goal_id_;
+    Eigen::Vector2d navigation_requested_xy_{Eigen::Vector2d::Zero()};
+    bool mission_goal_{false};
+    rclcpp::Time mission_lease_until_;
+    rclcpp::Time last_odom_at_, last_cloud_at_;
+    rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr mission_goal_sub_;
+    rclcpp::Subscription<std_msgs::msg::String>::SharedPtr navigation_command_sub_;
+    rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr turn_cloud_sub_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr cancel_execution_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr turn_check_pub_;
+    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr candidates_pub_;
+    rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr execute_turn_pub_;
+    bool mission_turn_{false};
+    double mission_yaw_{0.0};
+    rclcpp::Time turn_deadline_;
+    rclcpp::Time turn_aligned_since_;
+    std::string turnBlocked(double angle) const;
+    void publishReachableNeighbors(uint64_t request_id, std::istream &input);
+    void finishMissionTurn(const std::string &event, const std::string &detail);
+    void acceptNavigationGoal(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg, bool mission);
+    void navigationCommandCallback(const std_msgs::msg::String::ConstSharedPtr &msg);
+    void cancelMissionGoal(const std::string &reason);
+    bool withinNavigationGoalTolerance() const;
+    void finishNavigationGoal();
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr self_inflation_pub_;
 
     /* helper functions */
@@ -130,6 +159,9 @@ namespace scan_planner
     void getLocalTarget();
     void finishProcess();
     bool tryStartRecoveryBackup();
+    void publishNavigationStatus(
+      const std::string & event,
+      const std::string & detail = "");
     void publishSelfInflationMarker();
     double getOdomYaw() const;
     double estimateYawFromSegment(const Eigen::Vector3d &from, const Eigen::Vector3d &to) const;

@@ -38,6 +38,7 @@ set(scan_planner_dependencies
 
 add_executable(scan_planner_node
   src/scan_planner_node.cpp
+  src/reachable_neighbors.cpp
   src/scan_replan_fsm.cpp
   src/planner_manager.cpp)
 target_include_directories(scan_planner_node PRIVATE include)

@@ -11,6 +11,7 @@ import argparse
 import collections
 import json
 import os
+import select
 import socket
 import struct
 import threading
@@ -33,7 +34,7 @@ from geometry_msgs.msg import (
 )
 from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import JointState, PointCloud2
-from std_msgs.msg import Float32, String
+from std_msgs.msg import Bool, Float32, String
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker
 
@@ -67,6 +68,7 @@ UPLINK = [
     Topic("/tf", "tf2_msgs/msg/TFMessage", TFMessage, "tf"),
     Topic("/tf_static", "tf2_msgs/msg/TFMessage", TFMessage, "latched"),
     Topic("/LIO/odom_vehicle", "nav_msgs/msg/Odometry", Odometry, "sensor"),
+    Topic("/go2/imu_yaw", "std_msgs/msg/Float32", Float32, "sensor", 0.02),
     Topic("/LIO/odom_imu", "nav_msgs/msg/Odometry", Odometry, "sensor"),
     Topic(
         "/LIO/relocalized/odom_vehicle",
@@ -78,6 +80,14 @@ UPLINK = [
     Topic("/relocalization/map", "sensor_msgs/msg/PointCloud2", PointCloud2, "latched"),
     Topic("/relocalization/status", "std_msgs/msg/String", String, "latched"),
     Topic("/relocalization/fitness", "std_msgs/msg/Float32", Float32, "latched"),
+    Topic(
+        "/planning/navigation_status",
+        "std_msgs/msg/String",
+        String,
+        "latched",
+    ),
+    Topic("/planning/turn_check_result", "std_msgs/msg/String", String, "reliable"),
+    Topic("/planning/candidates", "std_msgs/msg/String", String, "reliable"),
     Topic("/grid_map/occupancy", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.50),
     Topic(
         "/grid_map/occupancy_inflate",
@@ -97,8 +107,11 @@ UPLINK = [
 
 DOWNLINK = [
     Topic("/move_base_simple/goal", "geometry_msgs/msg/PoseStamped", PoseStamped),
+    Topic("/planning/mission_goal", "geometry_msgs/msg/PoseStamped", PoseStamped),
+    Topic("/planning/navigation_command", "std_msgs/msg/String", String),
     Topic("/clicked_point", "geometry_msgs/msg/PointStamped", PointStamped),
     Topic("/cmd_vel", "geometry_msgs/msg/Twist", Twist),
+    Topic("/planning/go2_execution_pause", "std_msgs/msg/Bool", Bool),
     Topic(
         "/initialpose",
         "geometry_msgs/msg/PoseWithCovarianceStamped",
@@ -456,12 +469,12 @@ def serve_connection(conn, peer, node):
     node.store.add_client(session)
     session.start()
     try:
-        conn.settimeout(1.0)
+        conn.settimeout(30.0)
         while not session.stop_event.is_set() and rclpy.ok():
-            try:
-                frame = recv_frame(conn, time.monotonic() + 1.0)
-            except TimeoutError:
+            readable, _, _ = select.select([conn], [], [], 1.0)
+            if not readable:
                 continue
+            frame = recv_frame(conn, time.monotonic() + 5.0)
             if frame is None:
                 break
             node.publish_downlink(*frame)
@@ -507,6 +520,10 @@ def run_server(args):
             try:
                 conn, peer = server.accept()
             except socket.timeout:
+                continue
+            if args.allow_client and peer[0] not in args.allow_client:
+                node.get_logger().warning("Rejecting bridge client %s" % (peer[0],))
+                conn.close()
                 continue
             client_threads = {thread for thread in client_threads if thread.is_alive()}
             thread = threading.Thread(
@@ -560,7 +577,9 @@ class ClientNode(Node):
         self._clock_offset = offset_s
 
     def on_downlink(self, spec, msg):
-        shift_message_time(msg, self._clock_offset)
+        # SCAN echoes the original goal stamp as its navigation request ID.
+        if spec.name not in ("/move_base_simple/goal", "/planning/mission_goal"):
+            shift_message_time(msg, self._clock_offset)
         frame = encode_frame(spec.name, spec.type_name, serialize_message(msg))
         with self._connection_lock:
             conn = self._connection
@@ -687,6 +706,10 @@ def main():
     )
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument(
+        "--allow-client", default=os.environ.get("SCAN_BRIDGE_ALLOW_CLIENT", ""),
+        help="comma-separated allowed client IPs for --server",
+    )
+    parser.add_argument(
         "--topics",
         default="",
         help=(
@@ -696,6 +719,7 @@ def main():
     )
     parser.add_argument("--compress", action="store_true")
     args = parser.parse_args()
+    args.allow_client = {ip.strip() for ip in args.allow_client.split(",") if ip.strip()}
     ENABLE_COMPRESSION = args.compress
     if args.server:
         run_server(args)
