@@ -110,5 +110,8 @@ if (( CAMERA_ENABLED == 1 )); then
 fi
 
 printf 'TCP 客户端已就绪，打开 RViz。\n'
+if wait_local_topic /profocus/status 3; then
+  export SCAN_PROFOCUS=1
+fi
 cd "$LOCAL_WS"
 exec ros2 launch scan_planner rviz.launch.py rviz_config:=real

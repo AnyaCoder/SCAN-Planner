@@ -10,6 +10,7 @@ REMOTE_HOME=${SCAN_REMOTE_HOME:-/home/unitree}
 REMOTE_ROOT=${SCAN_REMOTE_ROOT:-$REMOTE_HOME/SCAN-Planner}
 REMOTE_GRAPH_WS=${SCAN_REMOTE_GRAPH_WS:-/unitree/module/graph_pid_ws}
 REMOTE_FASTLIO_WS=${SCAN_REMOTE_FASTLIO_WS:-$REMOTE_HOME/fastlio_ws}
+FASTLIO_CONFIG_DIR=${SCAN_FASTLIO_CONFIG_DIR:-$REMOTE_ROOT/src/planner/lio_bridge/config}
 REMOTE_AUTONOMY_WS=${SCAN_REMOTE_AUTONOMY_WS:-$REMOTE_HOME/autonomy_stack_go2}
 REMOTE_LOG_DIR=${SCAN_REMOTE_LOG_DIR:-/tmp/scan_planner_logs}
 LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
@@ -24,11 +25,19 @@ CLICKED_WAYPOINTS_DRIVE=${SCAN_CLICKED_WAYPOINTS_DRIVE:-0}
 YOLO_ENABLE=${SCAN_YOLO_ENABLE:-0}
 SEMANTIC_ENABLE=${SCAN_SEMANTIC_ENABLE:-0}
 VLM_ENABLE=${SCAN_VLM_ENABLE:-1}
+PROFOCUS_ENABLE=${SCAN_PROFOCUS:-0}
+if [[ "$PROFOCUS_ENABLE" == "1" ]]; then
+  VLM_ENABLE=0
+  NAVI_MODE=1
+  CLICKED_WAYPOINTS_ENABLE=0
+  export SCAN_PROFOCUS=1
+fi
 LOCAL_DDS_CONFIG=${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
 LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 REMOTE_PYTHON_EXECUTABLE=${SCAN_REMOTE_PYTHON:-/usr/bin/python3}
 BRIDGE_PORT=${SCAN_BRIDGE_PORT:-9000}
+BRIDGE_ALLOWED_CLIENTS=${SCAN_BRIDGE_ALLOW_CLIENT:-}
 
 export ROS_DOMAIN_ID
 
@@ -347,9 +356,12 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_SEMANTIC_ENABLE=0               1/0，是否启动 SegFormer-B0 室内语义分割
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
   SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 落点节点
+  SCAN_MISSION_ENABLE=1                1/0，是否启动长程任务状态机
+  SCAN_PROFOCUS=1                      使用 ProFocus 和对应的 RViz 审批
   SCAN_LOCAL_WS=...                    本地仓库根目录，默认从脚本位置推导
   SCAN_REMOTE_ROOT=...                 Go2 部署目录，默认 /home/unitree/SCAN-Planner
   SCAN_BRIDGE_PORT=9000                工作站与 Go2 的 TCP 桥端口
+  SCAN_BRIDGE_ALLOW_CLIENT=...         允许接入 Go2 TCP 桥的客户端 IP，以逗号分隔
   GO2_HOST=...                         SSH 目标，默认 unitree@$GO2_WIFI_HOST
   GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.77.2
 EOF
@@ -390,7 +402,7 @@ wait_for_remote_topic /livox/imu 20 || { show_remote_log "$REMOTE_LOG_DIR/livox.
 
 printf '[2/8] 启动 FAST-LIO2\n'
 start_remote fastlio "$REMOTE_ROOT" \
-  "ros2 launch fast_lio mapping.launch.py rviz:=false config_path:=$REMOTE_ROOT/src/planner/lio_bridge/config config_file:=mid360_fastlio.yaml tf_topic:=/fastlio/tf"
+  "ros2 launch fast_lio mapping.launch.py rviz:=false config_path:=$(printf '%q' "$FASTLIO_CONFIG_DIR") config_file:=mid360_fastlio.yaml tf_topic:=/fastlio/tf"
 wait_for_remote_topic /Odometry 40 || { show_remote_log "$REMOTE_LOG_DIR/fastlio.log"; die "FAST-LIO2 未发布 /Odometry"; }
 wait_for_remote_log "$REMOTE_LOG_DIR/fastlio.log" "Initialize the map kdtree" 25 || \
   { show_remote_log "$REMOTE_LOG_DIR/fastlio.log"; die "FAST-LIO2 地图初始化未完成"; }
@@ -422,7 +434,7 @@ wait_for_remote_node /cmd_vel_sport_bridge 25 || \
 
 printf '[6/8] 启动 Wi-Fi TCP 状态桥\n'
 start_remote wifi_bridge "$REMOTE_ROOT" \
-  "$REMOTE_PYTHON_EXECUTABLE $REMOTE_ROOT/tools/scan_wifi_bridge.py --server --bind 0.0.0.0 --port $BRIDGE_PORT"
+  "$REMOTE_PYTHON_EXECUTABLE $REMOTE_ROOT/tools/scan_wifi_bridge.py --server --bind 0.0.0.0 --port $BRIDGE_PORT --allow-client $(printf '%q' "$BRIDGE_ALLOWED_CLIENTS")"
 wait_for_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log" "listening on" 25 || \
   { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未开始监听 $BRIDGE_PORT"; }
 start_local wifi_bridge \
@@ -464,6 +476,26 @@ if (( VLM_ENABLED == 1 )); then
   else
     printf '警告: SCAN_VLM_ENABLE=1 但 SCAN_CAMERA_ENABLE=0，跳过 VLM\n' >&2
   fi
+fi
+if [[ "$PROFOCUS_ENABLE" == "1" ]]; then
+  profocus_root="$LOCAL_WS/ProFocus"
+  depth_dir="$REMOTE_ROOT/perception"
+  scp -q "$LOCAL_WS/perception/semantic/mono_depth_server.py" "$GO2_HOST:$depth_dir/semantic/"
+  start_remote mono_depth "$depth_dir" \
+    "$REMOTE_PYTHON_EXECUTABLE semantic/mono_depth_server.py engines/depth_anything_v2_indoor_small_fp16.engine --host $(printf '%q' "$GO2_WIFI_HOST")"
+  if [[ -z "${SCAN_VLM_API_URL:-}" ]]; then
+    start_llama_tunnel "$LOCAL_LOG_DIR" || die "llama.cpp 服务未就绪"
+  fi
+  printf -v profocus_command '%q ' env "PYTHONPATH=$profocus_root${PYTHONPATH:+:$PYTHONPATH}" \
+    "${SCAN_PROFOCUS_PYTHON:-$LOCAL_WS/perception/.venv/bin/python}" -m profocus.node \
+    --camera-topic "$CAMERA_COMPRESSED_TOPIC" \
+    --depth-url "http://$GO2_WIFI_HOST:8768/depth" \
+    --sam2-model-dir "$LOCAL_WS/perception/models/sam2.1-hiera-tiny" \
+    --sport-host "$GO2_HOST" \
+    --url "${SCAN_VLM_API_URL:-http://127.0.0.1:${SCAN_LLAMA_LOCAL_PORT:-8001}/v1/chat/completions}" \
+    --model "${SCAN_VLM_MODEL:-unsloth/Qwen3.5-27B-GGUF}"
+  start_local profocus "${profocus_command% }"
+  wait_local_topic /profocus/status 15 || die "ProFocus 未启动，请查看 $LOCAL_LOG_DIR/profocus.log"
 fi
 printf '\n[7/8] 打开 Publish Point 路径点记录器终端\n'
 if clicked_waypoints_enabled; then

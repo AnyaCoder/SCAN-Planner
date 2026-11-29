@@ -81,6 +81,10 @@ install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME} OPTIONAL)
 install(FILES launch/default.rviz launch/default_real.rviz
   DESTINATION share/${PROJECT_NAME}/rviz OPTIONAL)
+install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../../../ProFocus/
+  DESTINATION share/${PROJECT_NAME}/ProFocus
+  PATTERN "__pycache__" EXCLUDE
+  PATTERN ".gitignore" EXCLUDE)
 install(PROGRAMS
   scripts/clicked_waypoint_recorder.py
   scripts/mission_manager.py
