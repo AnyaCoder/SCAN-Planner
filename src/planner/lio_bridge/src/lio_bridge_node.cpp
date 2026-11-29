@@ -137,6 +137,8 @@ public:
     secondary_transform_x_ = declare_parameter<double>("secondary_transform_x", 0.0);
     secondary_transform_y_ = declare_parameter<double>("secondary_transform_y", 0.0);
     secondary_transform_z_ = declare_parameter<double>("secondary_transform_z", 0.0);
+    secondary_transform_roll_deg_ = declare_parameter<double>("secondary_transform_roll_deg", 0.0);
+    secondary_transform_pitch_deg_ = declare_parameter<double>("secondary_transform_pitch_deg", 0.0);
     secondary_transform_yaw_deg_ = declare_parameter<double>(
         "secondary_transform_yaw_deg", 0.0);
     output_vehicle_topic_ = declare_parameter<std::string>(
@@ -461,24 +463,28 @@ private:
     points.reserve(
       static_cast<size_t>(primary.width) * primary.height +
       static_cast<size_t>(secondary->width) * secondary->height);
-    const double transforms[3] = {
-      secondary_transform_x_, secondary_transform_y_, secondary_transform_z_};
+    // The fixed L1-to-Mid-360 extrinsic is independent of odometry startup alignment.
+    const tf2::Vector3 secondary_translation(
+      secondary_transform_x_, secondary_transform_y_, secondary_transform_z_);
     tf2::Quaternion secondary_rotation;
     constexpr double kPi = 3.14159265358979323846;
-    secondary_rotation.setRPY(0.0, 0.0, secondary_transform_yaw_deg_ * kPi / 180.0);
+    secondary_rotation.setRPY(
+      secondary_transform_roll_deg_ * kPi / 180.0,
+      secondary_transform_pitch_deg_ * kPi / 180.0,
+      secondary_transform_yaw_deg_ * kPi / 180.0);
     try {
-      const auto append_point = [&points, &transforms, &secondary_rotation](
+      const auto append_point = [&points, &secondary_translation, &secondary_rotation](
           float x, float y, float z, float intensity,
           bool apply_secondary_transform) {
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
           return;
         if (apply_secondary_transform) {
           const auto transformed = tf2::quatRotate(
-            secondary_rotation, tf2::Vector3(x, y, z));
+            secondary_rotation, tf2::Vector3(x, y, z)) + secondary_translation;
           points.push_back({
-            static_cast<float>(transformed.x() + transforms[0]),
-            static_cast<float>(transformed.y() + transforms[1]),
-            static_cast<float>(transformed.z() + transforms[2]),
+            static_cast<float>(transformed.x()),
+            static_cast<float>(transformed.y()),
+            static_cast<float>(transformed.z()),
             intensity});
         } else {
           points.push_back({x, y, z, intensity});
@@ -655,6 +661,8 @@ private:
   double secondary_transform_x_;
   double secondary_transform_y_;
   double secondary_transform_z_;
+  double secondary_transform_roll_deg_;
+  double secondary_transform_pitch_deg_;
   double secondary_transform_yaw_deg_;
   std::string output_vehicle_topic_;
   std::string output_imu_topic_;
