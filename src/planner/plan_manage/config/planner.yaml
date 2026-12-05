@@ -30,7 +30,7 @@ scan_planner_node:
     grid_map.obstacle_decay_en: true
     grid_map.obstacle_decay_time: 0.5
     grid_map.obstacle_decay_check_period: 0.2
-    grid_map.double_cylinder_radius: 0.20
+    grid_map.double_cylinder_radius: 0.18
     grid_map.double_cylinder_offset: 0.18
     grid_map.body_height: 0.4
     grid_map.obstacles_inflation_z_up: 0.1

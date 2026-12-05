@@ -41,4 +41,14 @@ ament_export_targets(export_plan_env HAS_LIBRARY_TARGET)
 ament_export_dependencies(
   cv_bridge Eigen3 geometry_msgs message_filters nav_msgs OpenCV PCL
   pcl_conversions rclcpp sensor_msgs tf2 tf2_ros visualization_msgs)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_collision_footprint test/test_collision_footprint.cpp
+    ENV ROS_DOMAIN_ID=183 ROS_LOCALHOST_ONLY=0)
+  if(TARGET test_collision_footprint)
+    target_link_libraries(test_collision_footprint plan_env)
+  endif()
+endif()
+
 ament_package()

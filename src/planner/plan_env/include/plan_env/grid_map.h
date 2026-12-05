@@ -227,8 +227,7 @@ private:
   void raycastProcess();
 
   inline void inflatePoint(const Eigen::Vector3i& pt, int inf_step_xy, int inf_step_z_up, int inf_step_z_down, vector<Eigen::Vector3i>& pts);
-  double inflationRadiusScale(double yaw) const;
-  int getCylinderOccupancy(const Eigen::Vector3d& pos, double radius_scale);
+  int getCylinderOccupancy(const Eigen::Vector3d& pos);
   inline int getLocalIndex(int id, int dim) const;
   inline int toAddressLocal(const Eigen::Vector3i& id_l) const;
   inline int toAddressLocal(int x, int y, int z) const;
