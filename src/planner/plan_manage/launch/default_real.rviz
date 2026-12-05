@@ -454,6 +454,17 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /grid_map/sliding_map_bbox
       Value: true
+    - Class: rviz_default_plugins/MarkerArray
+      Enabled: true
+      Name: Local Centerlines
+      Namespaces: {}
+      Topic:
+        Depth: 1
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
+        Value: /planning/centerline_branches
+      Value: true
     - Class: rviz_default_plugins/Marker
       Enabled: true
       Name: Goal

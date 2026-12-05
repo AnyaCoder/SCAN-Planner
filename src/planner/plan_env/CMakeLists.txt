@@ -21,7 +21,7 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
-add_library(plan_env src/grid_map.cpp src/raycast.cpp)
+add_library(plan_env src/grid_map.cpp src/raycast.cpp src/local_centerline.cpp)
 target_include_directories(plan_env PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
@@ -48,6 +48,10 @@ if(BUILD_TESTING)
     ENV ROS_DOMAIN_ID=183 ROS_LOCALHOST_ONLY=0)
   if(TARGET test_collision_footprint)
     target_link_libraries(test_collision_footprint plan_env)
+  endif()
+  ament_add_gtest(test_local_centerline test/test_local_centerline.cpp)
+  if(TARGET test_local_centerline)
+    target_link_libraries(test_local_centerline plan_env)
   endif()
 endif()
 

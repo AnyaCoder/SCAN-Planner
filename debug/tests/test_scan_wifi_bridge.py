@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from rclpy.serialization import deserialize_message
 from std_msgs.msg import String
-from visualization_msgs.msg import Marker
+from visualization_msgs.msg import Marker, MarkerArray
 
 
 spec = importlib.util.spec_from_file_location(
@@ -69,3 +69,18 @@ def test_non_marker_topics_still_keep_only_latest_message():
     assert deserialize_message(session.pop(0)[2], String).data == "new"
     assert session.pop(0) is None
     assert len(server.store.snapshot(session)) == 1
+
+
+def test_centerline_marker_array_keeps_frame_and_shifts_each_timestamp():
+    topic = next(t for t in bridge.UPLINK if t.name == "/planning/centerline_branches")
+    server, session = make_server(topic)
+    clear = Marker(action=Marker.DELETEALL)
+    line = marker(0, "local_centerline")
+    line.header.stamp.sec = 100
+    bundle = MarkerArray(markers=[clear, line])
+    bridge.ServerNode.on_uplink(server, topic, bundle)
+    received = deserialize_message(session.pop(0)[2], MarkerArray)
+    bridge.shift_message_time(received, 2.0)
+    assert len(received.markers) == 2
+    assert received.markers[0].action == Marker.DELETEALL
+    assert received.markers[1].header.stamp.sec == 102

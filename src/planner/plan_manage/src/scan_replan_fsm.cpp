@@ -169,6 +169,7 @@ namespace scan_planner
       RCLCPP_INFO(node_->get_logger(), "Preset waypoint mode will start after the first odometry message");
     else
       throw std::runtime_error("fsm.navi_mode must be 1, 2, or 3");
+    initLocalCenterline();
   }
 
   void SCANReplanFSM::planGlobalTrajbyGivenWps()

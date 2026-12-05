@@ -38,6 +38,7 @@ set(scan_planner_dependencies
 
 add_executable(scan_planner_node
   src/scan_planner_node.cpp
+  src/local_centerline.cpp
   src/reachable_neighbors.cpp
   src/scan_replan_fsm.cpp
   src/planner_manager.cpp)
@@ -101,6 +102,7 @@ if(BUILD_TESTING)
   add_launch_test(test/test_planner_startup.py TIMEOUT 30)
   add_launch_test(test/test_waypoint_parameters.py TIMEOUT 30)
   add_launch_test(test/test_cautious_mode.py TIMEOUT 60)
+  add_launch_test(test/test_local_centerline.py TIMEOUT 60)
   ament_add_gtest(test_motion_limits test/test_motion_limits.cpp)
   if(TARGET test_motion_limits)
     target_include_directories(test_motion_limits PRIVATE include)
