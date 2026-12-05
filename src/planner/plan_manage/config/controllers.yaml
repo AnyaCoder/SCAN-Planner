@@ -7,6 +7,8 @@ closed_loop_controller:
     kp_yaw: 1.5
     max_vx: 0.75
     max_vy: 0.35
+    max_acc: 0.5
+    cautious_mode: true
     max_vyaw: 1.0
     finish_dist: 0.15
     recovery_speed: 0.15

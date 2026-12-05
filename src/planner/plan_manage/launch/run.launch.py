@@ -69,6 +69,7 @@ def _setup(context):
         LaunchConfiguration("lidar_need_extrinsic").perform(context)
     )
     navi_mode = int(LaunchConfiguration("navi_mode").perform(context))
+    cautious_mode = _as_bool(LaunchConfiguration("cautious_mode").perform(context))
     if sensor_type not in ("lidar", "depth"):
         raise RuntimeError("sensor_type must be 'lidar' or 'depth'")
     if controller_mode not in ("open_loop", "closed_loop"):
@@ -111,12 +112,16 @@ def _setup(context):
         **common,
         **intrinsics,
         "fsm.navi_mode": navi_mode,
+        "fsm.cautious_mode": cautious_mode,
         "grid_map.sensor_type": sensor_type,
         "grid_map.cloud_is_world": cloud_is_world,
         "grid_map.need_extrinsic": need_extrinsic,
     }
     planner_overrides_file = _write_node_parameter_file(
         "scan_planner_node", planner_overrides
+    )
+    controller_overrides_file = _write_node_parameter_file(
+        "closed_loop_controller", {**common, "cautious_mode": cautious_mode}
     )
     actions = [
         Node(
@@ -180,7 +185,7 @@ def _setup(context):
                 executable="closed_loop_controller",
                 name="closed_loop_controller",
                 output="screen",
-                parameters=[controllers_yaml, common],
+                parameters=[controllers_yaml, controller_overrides_file],
                 remappings=[
                     ("body_pose", body_pose),
                     ("cmd_vel", "/cmd_vel" if is_real else "/quad_0/cmd_vel"),
@@ -251,6 +256,7 @@ def generate_launch_description():
         [
             DeclareLaunchArgument("is_real_world", default_value="false"),
             DeclareLaunchArgument("navi_mode", default_value="1"),
+            DeclareLaunchArgument("cautious_mode", default_value="true"),
             DeclareLaunchArgument("sensor_type", default_value="lidar"),
             DeclareLaunchArgument("controller_mode", default_value="closed_loop"),
             DeclareLaunchArgument("keypoints_file", default_value=""),

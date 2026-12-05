@@ -25,6 +25,7 @@
 #endif
 
 #include "bspline_opt/uniform_bspline.h"
+#include "plan_manage/motion_limits.hpp"
 
 namespace scan_planner
 {
@@ -39,6 +40,8 @@ public:
     kp_yaw_ = declare_parameter<double>("kp_yaw", 1.5);
     max_vx_ = declare_parameter<double>("max_vx", 0.75);
     max_vy_ = declare_parameter<double>("max_vy", 0.35);
+    max_acc_ = declare_parameter<double>("max_acc", 0.5);
+    cautious_mode_ = declare_parameter<bool>("cautious_mode", true);
     max_vyaw_ = std::min(declare_parameter<double>("max_vyaw", 1.0), kMaxVYawLimit);
     finish_dist_ = declare_parameter<double>("finish_dist", 0.15);
     recovery_speed_ = declare_parameter<double>("recovery_speed", 0.15);
@@ -46,6 +49,12 @@ public:
     if (recovery_speed_ <= 0.0 || recovery_max_distance_ <= 0.0)
       throw std::invalid_argument("recovery speed and distance must be positive");
 
+    cautious_mode_sub_ = create_subscription<std_msgs::msg::Bool>(
+        "planning/cautious_mode", rclcpp::QoS(1).reliable().transient_local(),
+        [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+          cautious_mode_ = msg->data;
+          set_parameter(rclcpp::Parameter("cautious_mode", cautious_mode_));
+        });
     bspline_sub_ = create_subscription<scan_planner_msgs::msg::Bspline>(
         "planning/bspline", 10,
         std::bind(&ClosedLoopController::bsplineCallback, this, std::placeholders::_1));
@@ -81,6 +90,7 @@ public:
     cmd_timer_ = create_wall_timer(std::chrono::milliseconds(10),
                                    std::bind(&ClosedLoopController::cmdCallback, this));
     last_update_time_ = now();
+    last_command_time_ = last_update_time_;
     RCLCPP_INFO(get_logger(), "Closed-loop controller ready");
   }
 
@@ -92,12 +102,6 @@ private:
     while (angle > M_PI) angle -= 2.0 * M_PI;
     while (angle < -M_PI) angle += 2.0 * M_PI;
     return angle;
-  }
-
-  static Eigen::Vector2d clampNorm(const Eigen::Vector2d &value, double max_norm)
-  {
-    const double norm = value.norm();
-    return (norm <= max_norm || norm < 1e-6) ? value : value / norm * max_norm;
   }
 
   double estimateDesiredYaw(double t_cur, const Eigen::Vector3d &pos_des) const
@@ -112,6 +116,8 @@ private:
 
   void publishStop(double yaw_rate = 0.0)
   {
+    last_velocity_world_.setZero();
+    last_command_time_ = now();
     geometry_msgs::msg::Twist cmd;
     cmd.angular.z = std::clamp(yaw_rate, -max_vyaw_, max_vyaw_);
     cmd_vel_pub_->publish(cmd);
@@ -237,9 +243,14 @@ private:
     pos_des = traj_[0].evaluateDeBoorT(exec_time_);
     const Eigen::Vector3d vel_des = traj_[1].evaluateDeBoorT(exec_time_);
     const Eigen::Vector2d pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
-    const Eigen::Vector2d vel_world = clampNorm(
+    const double velocity_limit = cautious_mode_
+        ? std::min(kCautiousVelocity, std::max(max_vx_, max_vy_)) : std::max(max_vx_, max_vy_);
+    const double acceleration_limit = cautious_mode_
+        ? std::min(kCautiousAcceleration, max_acc_) : max_acc_;
+    const Eigen::Vector2d vel_world = limitTranslation(
         Eigen::Vector2d(vel_des.x(), vel_des.y()) + kp_pos_ * pos_error,
-        std::max(max_vx_, max_vy_));
+        last_velocity_world_, velocity_limit, acceleration_limit,
+        (current_time - last_command_time_).seconds());
     const double c = std::cos(odom_yaw_);
     const double s = std::sin(odom_yaw_);
     geometry_msgs::msg::Twist command;
@@ -253,6 +264,9 @@ private:
       stop_hold_ticks_ = 2;
       publishExecutionFrozen(false);
     }
+    last_velocity_world_ << c * command.linear.x - s * command.linear.y,
+                            s * command.linear.x + c * command.linear.y;
+    last_command_time_ = current_time;
     cmd_vel_pub_->publish(command);
   }
 
@@ -260,6 +274,11 @@ private:
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr execution_frozen_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr recovery_done_pub_;
   rclcpp::Subscription<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cautious_mode_sub_;
+  bool cautious_mode_{true};
+  double max_acc_{0.5};
+  Eigen::Vector2d last_velocity_world_{Eigen::Vector2d::Zero()};
+  rclcpp::Time last_command_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr recovery_sub_;
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cancel_sub_;

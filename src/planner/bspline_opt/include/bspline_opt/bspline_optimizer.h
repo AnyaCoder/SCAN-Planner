@@ -54,6 +54,11 @@ namespace scan_planner
     /* main API */
     void setEnvironment(const GridMap::Ptr &env);
     void setParam(rclcpp::Node *node);
+    void setMotionLimits(double velocity, double acceleration)
+    {
+      max_vel_ = velocity;
+      max_acc_ = acceleration;
+    }
     Eigen::MatrixXd BsplineOptimizeTraj(const Eigen::MatrixXd &points, const double &ts,
                                         const int &cost_function, int max_num_id, int max_time_id);
 

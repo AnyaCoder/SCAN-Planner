@@ -35,6 +35,7 @@ namespace scan_planner
                                  const std::vector<Eigen::Vector3d> &waypoints, const Eigen::Vector3d &end_vel, const Eigen::Vector3d &end_acc);
 
     void initPlanModules(rclcpp::Node *node, PlanningVisualization::Ptr vis = nullptr);
+    void setCautiousMode(bool enabled);
     std::vector<Eigen::Vector3d> searchLocalGridPath(
         const Eigen::Vector3d &start, const Eigen::Vector3d &target);
 
@@ -45,6 +46,7 @@ namespace scan_planner
 
   private:
     rclcpp::Node *node_{nullptr};
+    PlanParameters normal_parameters_;
     /* main planning algorithms & modules */
     PlanningVisualization::Ptr visualization_;
 

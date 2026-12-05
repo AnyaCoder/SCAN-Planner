@@ -1,5 +1,6 @@
 // #include <fstream>
 #include <plan_manage/planner_manager.h>
+#include <plan_manage/motion_limits.hpp>
 #include <chrono>
 #include <thread>
 
@@ -82,6 +83,23 @@ namespace scan_planner
     bspline_optimizer_rebound_->a_star_->initGridMap(grid_map_, Eigen::Vector3i(200, 200, 100));
 
     visualization_ = vis;
+    normal_parameters_ = pp_;
+  }
+
+  void SCANPlannerManager::setCautiousMode(bool enabled)
+  {
+    pp_ = normal_parameters_;
+    if (enabled)
+    {
+      pp_.max_vel_ = std::min(pp_.max_vel_, kCautiousVelocity);
+      pp_.max_acc_ = std::min(pp_.max_acc_, kCautiousAcceleration);
+    }
+    bspline_optimizer_rebound_->setMotionLimits(pp_.max_vel_, pp_.max_acc_);
+    node_->set_parameters({
+        rclcpp::Parameter("manager.max_vel", pp_.max_vel_),
+        rclcpp::Parameter("manager.max_acc", pp_.max_acc_),
+        rclcpp::Parameter("optimization.max_vel", pp_.max_vel_),
+        rclcpp::Parameter("optimization.max_acc", pp_.max_acc_)});
   }
 
   // !SECTION

@@ -3,6 +3,7 @@ scan_planner_node:
     use_sim_time: false
 
     fsm.navi_mode: 1
+    fsm.cautious_mode: true
     fsm.thresh_replan: 1.0
     fsm.thresh_no_replan: 0.1
     fsm.planning_horizon: 5.0
@@ -11,8 +12,6 @@ scan_planner_node:
     fsm.max_replan_fail_count: 5
     fsm.replan_cooldown: 0.2
     fsm.recovery_backup_enable: true
-    fsm.recovery_trigger_fail_count: 3
-    fsm.recovery_max_attempts: 2
     fsm.recovery_backup_distance: 0.35
     fsm.recovery_min_distance: 0.12
     fsm.recovery_speed: 0.15

@@ -1,6 +1,35 @@
 # 当前施工：长程任务导航
 
-更新日期：2026-11-29
+更新日期：2026-12-04
+
+## 手动目标失败恢复
+
+2D Goal Pose 规划失败后，每次后退一次再规划一次。后退次数不设上限，
+沿用现有后方碰撞查询；后方无可退空间时，连续规划失败五次才停止并释放目标。
+每次成功后退都会清零连续规划失败次数。任务模式仍使用已有任务恢复流程。
+工作站和 Go2 Release 编译通过。隔离 ROS 模拟验证连续四次“一次失败、一次后退”，
+后方阻塞后恰好连续失败五次释放目标；0.18 m 半径和固定膨胀显示两项回归通过。
+Go2 规划器、控制器已更新重启，雷达和定位保持运行。
+
+## 谨慎模式
+
+RViz 面板提供“谨慎模式”开关，默认开启，规划速度为 0.4 m/s、加速度为
+0.3 m/s²；关闭后恢复原有配置的 0.75 m/s、0.5 m/s²。控制器同时限制平移合速度
+和速度变化率，模式切换时逐渐减速，紧急停车仍立即执行。
+模式通过 `/planning/navigation_command` 的 `cautious on` / `cautious off` 切换，
+`/planning/cautious_mode` 发布当前状态。切换同步更新规划器、B 样条优化器和控制器，
+执行中的目标触发重规划。启动可用 `SCAN_CAUTIOUS_MODE=0` 或
+`ros2 launch scan_planner run.launch.py cautious_mode:=false` 关闭。
+限速使用原有 B 样条速度、加速度参数和时间重分配算法，保留原有可行性容差。
+首次真机目标暴露出额外收紧容差导致轨迹被连续拒绝，本轮已撤回该容差修改。
+
+工作站和 Go2 的 Release 编译均通过。工作站规划器 33 项检查及三项 TCP 桥回归通过，
+Go2 的模式切换集成测试和三项速度、加速度回归通过；测试速度输出使用隔离话题。
+新版本已同步到 Go2 并重启规划器、控制器和两端状态桥，实测工作站经 TCP 桥
+关闭、再开启模式成功，规划器和优化器当前限值确认为 0.4 m/s、0.3 m/s²。
+更新界面时发现 FAST-LIO 已以 `std::bad_alloc` 退出，已用原启动配置恢复定位，
+双雷达点云、里程计和地图重新发布；定位重启前的待审批候选已重新观测生成。
+工作站继续同时收到前后圆柱 ID 0 和 1，真机运动仍由操作员在 RViz 审批。
 
 ## ProFocus 办公室导航
 
@@ -29,14 +58,17 @@ ProFocus 源码纳入本仓库的 `ProFocus/`，候选生成、图搜索和 ROS 
 SCAN 的路径规划、避障和局部地图使用双 LiDAR。
 L1 的 `/utlidar/cloud_base` 使用固定外参直接转换到 Mid-360 的 `body` 系。
 重叠地面用于约束外参的高度、横滚和俯仰，融合外参与里程计启动对齐独立。
-SCAN 的碰撞查询按查询方向与机体当前朝向的夹角调整水平膨胀半径。0° 为原值的
-0.25 倍，0° 到 90° 线性插值，90° 及以上使用原值。
-RViz 的膨胀点云按机体到各栅格的方位使用同一插值规则。
+SCAN 的双圆柱碰撞查询使用固定 0.18 m 半径（直径 0.36 m），圆心沿查询朝向前后偏移
+0.18 m。障碍膨胀点云恢复统一固定半径，RViz 显示与规划使用同一份完整膨胀占用缓冲。
+工作站和 Go2 Release 编译通过，两项固定半径与膨胀显示回归通过；Go2 已更新重启规划器。
 RViz 左下角以 2 Hz 预览前置相机的单目深度，固定色标近亮远暗。
 前相机画面按帧将地面候选点的世界坐标投回原始 RGB，并显示路点编号。
 现有长程任务和单步模式仍可按原有启动方式使用。
 Go2 的 Wi-Fi TCP 桥支持多工作站同时连接，启动时用逗号分隔的
 `SCAN_BRIDGE_ALLOW_CLIENT` 指定允许接入的工作站地址。
+Marker 的限流、发送队列和重连快照按话题、命名空间和 ID 分别维护，保留同一帧的
+前后双圆柱；自膨胀标记的转发间隔为 0.1 秒，工作站发布缓存可容纳多个 Marker。
+三项桥接回归通过，两端 TCP 桥已更新重启，工作站实测同时收到圆柱 ID 0 和 1。
 
 工作站和 Go2 的 Foxy 编译已通过，工作站通过 40 项测试、模拟 ROS 审批和
 SCAN 协议回放。Go2 经 `Go2-PC` USB 热点运行全链路。ProFocus 直接订阅相机桥的
@@ -161,8 +193,10 @@ source /opt/ros/foxy/setup.bash
 /usr/bin/python3 -m py_compile \
   src/planner/plan_manage/scripts/vlm_common.py \
   src/planner/plan_manage/scripts/vlm_pixel_shadow.py
-colcon build --packages-select scan_planner --symlink-install
+colcon build --packages-select plan_env path_searching bspline_opt traj_utils scan_planner --symlink-install
+colcon test --packages-select plan_env --event-handlers console_direct+ --return-code-on-test-failure
 /usr/bin/python3 -m pytest -q src/planner/plan_manage/test
+/usr/bin/python3 -m pytest -q debug/tests/test_scan_wifi_bridge.py
 ```
 
 真机启动与停止使用：

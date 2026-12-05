@@ -17,6 +17,7 @@ LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_WS=${SCAN_LOCAL_WS:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 ROS_DOMAIN_ID=${SCAN_ROS_DOMAIN_ID:-0}
 NAVI_MODE=${SCAN_NAVI_MODE:-1}
+CAUTIOUS_MODE=${SCAN_CAUTIOUS_MODE:-1}
 KEYPOINTS_FILE=${SCAN_KEYPOINTS_FILE:-}
 CLICKED_WAYPOINTS_ENABLE=${SCAN_CLICKED_WAYPOINTS_ENABLE:-auto}
 CLICKED_WAYPOINTS_FILE=${SCAN_CLICKED_WAYPOINTS_FILE:-$LOCAL_WS/maps/clicked_waypoints.yaml}
@@ -357,6 +358,7 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
   SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 落点节点
   SCAN_MISSION_ENABLE=1                1/0，是否启动长程任务状态机
+  SCAN_CAUTIOUS_MODE=1                 1/0，谨慎模式（0.4 m/s、0.3 m/s²），可在 RViz 切换
   SCAN_PROFOCUS=1                      使用 ProFocus 和对应的 RViz 审批
   SCAN_LOCAL_WS=...                    本地仓库根目录，默认从脚本位置推导
   SCAN_REMOTE_ROOT=...                 Go2 部署目录，默认 /home/unitree/SCAN-Planner
@@ -420,7 +422,7 @@ if [[ -n "$KEYPOINTS_FILE" ]]; then
   SCAN_KEYPOINTS_ARG="keypoints_file:=$KEYPOINTS_FILE"
 fi
 start_remote scan "$REMOTE_ROOT" \
-  "ros2 launch scan_planner run.launch.py is_real_world:=true navi_mode:=$NAVI_MODE $SCAN_KEYPOINTS_ARG sensor_type:=lidar controller_mode:=closed_loop"
+  "ros2 launch scan_planner run.launch.py is_real_world:=true navi_mode:=$NAVI_MODE cautious_mode:=$CAUTIOUS_MODE $SCAN_KEYPOINTS_ARG sensor_type:=lidar controller_mode:=closed_loop"
 wait_for_remote_node /scan_planner_node 35 || { show_remote_log "$REMOTE_LOG_DIR/scan.log"; die "SCAN-Planner 节点未启动"; }
 wait_for_remote_topic /grid_map/occupancy 35 || { show_remote_log "$REMOTE_LOG_DIR/scan.log"; die "SCAN-Planner 未发布栅格地图"; }
 wait_for_remote_log "$REMOTE_LOG_DIR/scan.log" "wait for goal" 25 || \

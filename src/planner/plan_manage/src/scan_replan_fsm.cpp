@@ -81,9 +81,6 @@ namespace scan_planner
     max_replan_fail_count_ = load_parameter<int>(node_, "fsm.max_replan_fail_count", 5);
     replan_cooldown_sec_ = load_parameter<double>(node_, "fsm.replan_cooldown", 0.2);
     recovery_enable_ = load_parameter<bool>(node_, "fsm.recovery_backup_enable", true);
-    recovery_trigger_fail_count_ =
-        load_parameter<int>(node_, "fsm.recovery_trigger_fail_count", 3);
-    recovery_max_attempts_ = load_parameter<int>(node_, "fsm.recovery_max_attempts", 2);
     recovery_backup_distance_ =
         load_parameter<double>(node_, "fsm.recovery_backup_distance", 0.35);
     recovery_min_distance_ = load_parameter<double>(node_, "fsm.recovery_min_distance", 0.12);
@@ -118,6 +115,9 @@ namespace scan_planner
     visualization_.reset(new PlanningVisualization(node_));
     planner_manager_.reset(new SCANPlannerManager);
     planner_manager_->initPlanModules(node_, visualization_);
+    cautious_mode_pub_ = node_->create_publisher<std_msgs::msg::Bool>(
+        "planning/cautious_mode", rclcpp::QoS(1).reliable().transient_local());
+    setCautiousMode(load_parameter<bool>(node_, "fsm.cautious_mode", true));
 
     /* callback */
     exec_timer_ = node_->create_wall_timer(std::chrono::milliseconds(10),
@@ -708,7 +708,7 @@ namespace scan_planner
     case GEN_NEW_TRAJ:
     {
       if (node_->now().seconds() < next_replan_attempt_sec_)
-        break;
+        return;
       setStartStateFromOdomOrCurrentTraj();
 
       // Eigen::Vector3d rot_x = odom_orient_.toRotationMatrix().block(0, 0, 3, 1);
@@ -752,7 +752,7 @@ namespace scan_planner
         return;
       }
       if (node_->now().seconds() < next_replan_attempt_sec_)
-        break;
+        return;
 
       if (planFromCurrentTraj())
       {
@@ -914,7 +914,7 @@ namespace scan_planner
     if (exec_state_ == RECOVERY_BACKUP)
       return;
 
-    if (!mission_goal_ && recovery_enable_ && replan_fail_count_ >= recovery_trigger_fail_count_ &&
+    if (!mission_goal_ && recovery_enable_ && replan_fail_count_ > 0 &&
         tryStartRecoveryBackup())
     {
       replan_fail_count_ = 0;
@@ -1016,13 +1016,36 @@ namespace scan_planner
     return {};
   }
 
+  void SCANReplanFSM::setCautiousMode(bool enabled)
+  {
+    cautious_mode_ = enabled;
+    planner_manager_->setCautiousMode(enabled);
+    node_->set_parameter(rclcpp::Parameter("fsm.cautious_mode", enabled));
+    std_msgs::msg::Bool state;
+    state.data = enabled;
+    cautious_mode_pub_->publish(state);
+    RCLCPP_INFO(node_->get_logger(), "Cautious mode %s: speed %.2f m/s, acceleration %.2f m/s^2",
+                enabled ? "on" : "off", planner_manager_->pp_.max_vel_, planner_manager_->pp_.max_acc_);
+  }
+
   void SCANReplanFSM::navigationCommandCallback(
     const std_msgs::msg::String::ConstSharedPtr &msg)
   {
     std::istringstream input(msg->data);
     std::string command;
     input >> command;
-    if (command == "reachable_neighbors")
+    if (command == "cautious")
+    {
+      std::string mode;
+      input >> mode;
+      if (mode != "on" && mode != "off")
+        return;
+      setCautiousMode(mode == "on");
+      next_replan_attempt_sec_ = 0.0;
+      if (have_target_ && exec_state_ == EXEC_TRAJ)
+        changeFSMExecState(REPLAN_TRAJ, "CAUTIOUS_MODE");
+    }
+    else if (command == "reachable_neighbors")
     {
       uint64_t request_id;
       if (input >> request_id)
@@ -1085,8 +1108,6 @@ namespace scan_planner
 
   bool SCANReplanFSM::tryStartRecoveryBackup()
   {
-    if (!recovery_enable_ || recovery_attempts_ >= recovery_max_attempts_)
-      return false;
     if (!have_odom_ || !planner_manager_ || !planner_manager_->grid_map_)
       return false;
 
@@ -1120,7 +1141,7 @@ namespace scan_planner
     if (chosen_distance < recovery_min_distance_)
     {
       RCLCPP_WARN(node_->get_logger(),
-                  "No safe space behind for recovery backup; keeping emergency stop");
+                  "No safe space behind for recovery backup; retrying planning");
       return false;
     }
 
@@ -1137,8 +1158,8 @@ namespace scan_planner
         "recovery_backup",
         "SCAN is backing up after repeated planning failures");
     RCLCPP_WARN(node_->get_logger(),
-                "Planning stuck; backing up %.2f m at %.2f m/s (attempt %d/%d)",
-                chosen_distance, recovery_speed_, recovery_attempts_, recovery_max_attempts_);
+                "Planning stuck; backing up %.2f m at %.2f m/s (attempt %d)",
+                chosen_distance, recovery_speed_, recovery_attempts_);
     changeFSMExecState(RECOVERY_BACKUP, "RECOVERY");
     return true;
   }

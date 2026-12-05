@@ -95,10 +95,17 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME} OPTIONAL)
 
 if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
   find_package(launch_testing_ament_cmake REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
   add_launch_test(test/test_planner_startup.py TIMEOUT 30)
   add_launch_test(test/test_waypoint_parameters.py TIMEOUT 30)
+  add_launch_test(test/test_cautious_mode.py TIMEOUT 60)
+  ament_add_gtest(test_motion_limits test/test_motion_limits.cpp)
+  if(TARGET test_motion_limits)
+    target_include_directories(test_motion_limits PRIVATE include)
+    target_link_libraries(test_motion_limits Eigen3::Eigen)
+  endif()
   ament_add_pytest_test(test_vlm_common test/test_vlm_common.py)
   ament_add_pytest_test(
     test_vlm_topdown_projection

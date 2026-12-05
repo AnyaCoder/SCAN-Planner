@@ -6,6 +6,7 @@
 #include <string>
 
 #include <QImage>
+#include <QCheckBox>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
@@ -19,6 +20,7 @@
 #include <rviz_common/panel.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <std_msgs/msg/string.hpp>
+#include <std_msgs/msg/bool.hpp>
 
 namespace scan_planner
 {
@@ -52,6 +54,11 @@ private:
   const bool profocus_;
 
   QLabel * status_label_{nullptr};
+  QCheckBox * cautious_mode_checkbox_{nullptr};
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr navigation_command_pub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr cautious_mode_sub_;
+  bool cautious_mode_known_{false};
+  bool cautious_mode_{true};
   QLabel * mission_label_{nullptr};
   QLineEdit * instruction_edit_{nullptr};
   QLabel * topdown_label_{nullptr};

@@ -71,6 +71,9 @@ namespace scan_planner
     /* planning data */
     bool trigger_, have_target_, have_odom_, have_new_target_;
     bool preset_started_{false};
+    bool cautious_mode_{true};
+    void setCautiousMode(bool enabled);
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr cautious_mode_pub_;
     bool go2_execution_frozen_;
     bool enable_fail_safe_, need_hover_stop_;
     FSM_EXEC_STATE exec_state_;
@@ -80,8 +83,6 @@ namespace scan_planner
     double replan_cooldown_sec_{0.2};
     double next_replan_attempt_sec_{0.0};
     bool recovery_enable_{true};
-    int recovery_trigger_fail_count_{3};
-    int recovery_max_attempts_{2};
     int recovery_attempts_{0};
     double recovery_backup_distance_{0.35};
     double recovery_min_distance_{0.12};

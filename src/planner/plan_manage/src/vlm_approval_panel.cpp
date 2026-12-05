@@ -7,6 +7,7 @@
 #include <QMainWindow>
 #include <QPixmap>
 #include <QSizePolicy>
+#include <QSignalBlocker>
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QVBoxLayout>
@@ -32,6 +33,19 @@ VlmApprovalPanel::VlmApprovalPanel(QWidget * parent)
   mission_title_font.setBold(true);
   mission_title->setFont(mission_title_font);
   layout->addWidget(mission_title);
+
+  cautious_mode_checkbox_ = new QCheckBox("谨慎模式 · 0.4 m/s · 0.3 m/s²", this);
+  cautious_mode_checkbox_->setChecked(true);
+  cautious_mode_checkbox_->setEnabled(false);
+  cautious_mode_checkbox_->setToolTip("关闭后恢复 0.75 m/s、0.5 m/s²；切换后自动重规划。");
+  layout->addWidget(cautious_mode_checkbox_);
+  connect(cautious_mode_checkbox_, &QCheckBox::clicked, this, [this](bool enabled) {
+    if (navigation_command_pub_) {
+      std_msgs::msg::String command;
+      command.data = enabled ? "cautious on" : "cautious off";
+      navigation_command_pub_->publish(command);
+    }
+  });
 
   instruction_edit_ = new QLineEdit(this);
   instruction_edit_->setPlaceholderText(
@@ -155,6 +169,15 @@ void VlmApprovalPanel::onInitialize()
   }
 
   auto node = ros_node->get_raw_node();
+  navigation_command_pub_ = node->create_publisher<std_msgs::msg::String>(
+    "/planning/navigation_command", 10);
+  cautious_mode_sub_ = node->create_subscription<std_msgs::msg::Bool>(
+    "/planning/cautious_mode", rclcpp::QoS(1).reliable().transient_local(),
+    [this](std_msgs::msg::Bool::ConstSharedPtr message) {
+      std::lock_guard<std::mutex> guard(status_mutex_);
+      cautious_mode_ = message->data;
+      cautious_mode_known_ = true;
+    });
   if (profocus_) {
     rclcpp::QoS latched(1);
     latched.transient_local().reliable();
@@ -463,6 +486,12 @@ void VlmApprovalPanel::refreshProFocus(const Json::Value & status)
 
 void VlmApprovalPanel::refreshStatus()
 {
+  {
+    std::lock_guard<std::mutex> guard(status_mutex_);
+    const QSignalBlocker blocker(cautious_mode_checkbox_);
+    cautious_mode_checkbox_->setEnabled(cautious_mode_known_);
+    cautious_mode_checkbox_->setChecked(cautious_mode_);
+  }
   refreshMedia();
   std::string mission_status;
   std::string status;
