@@ -620,9 +620,6 @@ void GridMap::raycastProcess()
   double max_z = mp_.map_min_boundary_(2);
 
   RayCaster raycaster;
-  // RayCaster traverses from the return toward the sensor and excludes its
-  // final voxel. A valid scan also observes the ray origin as free space.
-  setCacheOccupancy(md_.ray_pos_, 0);
   Eigen::Vector3d half = Eigen::Vector3d(0.5, 0.5, 0.5);
   Eigen::Vector3d ray_pt, pt_w;
 

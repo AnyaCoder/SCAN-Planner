@@ -2,22 +2,40 @@
 
 更新日期：2026-12-05
 
-## 实时局部通道中心线
+## 中心线实验撤销
 
-本轮先将原工作区按碰撞模型、Wi-Fi 桥、谨慎模式与手动目标恢复三批提交，
-推送至 `anya/ros2-community`，备份位置为 `b10235b`。
-随后接入独立的几何中心线提取，复用现有双 LiDAR 滑动地图的 10 m × 10 m
-窗口与 0.05 m 栅格，保留半径 0.18 m、中心偏移 ±0.18 m 的双圆柱。
-默认 5 Hz 投影已观测空间、计算距离场和中轴骨架、搜索连通分支、平滑并调用
-原碰撞查询校验。未知区域不连通；观测过期时清空输出。射线更新补充传感器起点
-空闲观测，避免原射线终点不入遍历留下机器人附近的未知格。
+按用户要求移除本轮实时几何中心线实验，包括算法、状态、话题、Wi-Fi 桥、
+RViz 显示、测试及流程文档，并撤回为该实验补充的射线起点更新。
+窗口与栅格配置沿用原值。
+工作站与 Go2 仅构建 `plan_env` 和 `scan_planner_node` 目标，均通过；桥接回归
+3 项通过。撤销版本已同步并局部重启导航、两端桥和
+工作站 RViz，雷达、FAST-LIO 与 lio_bridge 进程保持运行。工作站实时图中
+已无本轮中心线及自由空间话题。
+此前为部署实验新增的局部重启参数已撤回，启动与停止脚本恢复原有接口。
 
-新增 `/planning/local_free_space`、`/planning/local_centerline`、
-`/planning/centerline_branches` 和 `/planning/centerline_status`，接入现有
-Wi-Fi 桥和实机 RViz。中心线提供局部几何参考，目标选择和运动继续走现有流程。
-正式流程、参数、验证命令与场景边界见 [LOCAL_CENTERLINE_FLOW.md](LOCAL_CENTERLINE_FLOW.md)。
-工作站五个相关包 Release 编译通过。地图模块 10 项、规划器 34 项、桥接 4 项
-检查均通过，包含模拟三维点云全链路、断流失效与恢复；尚未部署真机。
+## RViz 显示检查
+
+对照原作者 `wuyi2121/SCAN-Planner`，不是 `AnyaCoder` 的远程仓库：
+
+- [main / default.rviz](https://github.com/wuyi2121/SCAN-Planner/blob/b645d902d9a323a5f26e1da7d691d651fea916be/src/planner/plan_manage/launch/default.rviz)：
+  占用图、膨胀图默认关闭，二者 `Decay Time` 均为 0，颜色为 Z 轴 `AxisColor`。
+- [ros2-community / default.rviz](https://github.com/wuyi2121/SCAN-Planner/blob/d0b921c9b05a6d291d144d60882b2e0e88d2c0e0/src/planner/plan_manage/launch/default.rviz)：
+  两层默认开启，`Decay Time` 均为 0，均按 Z 高度自动确定色带范围。
+- 当前真机加载 `default_real.rviz`。其中 `Occupancy` 曾设置为 3600 秒，
+  会在 RViz 中累积一小时的地图快照；滑窗移动或障碍衰减后，旧快照仍会显示。
+  该设置来自此前路点编辑提交 `5922491`，上游没有这个设置。
+  现已恢复为 0 并重开 RViz，只显示最新地图快照。
+- 撤销前静止抽样：边界为 10 m × 10 m × 5 m；1437 个占用点、88804 个
+  膨胀点均在当前边界内，越界点为 0。发布端按滑窗索引遍历，彩色旧区域
+  的残留来自显示累积。白色 `Current Scan` 是实时原始融合回波，其显示没有
+  按占用地图边界裁剪，因此窗口外仍可能出现白色实时点。
+- 橙红色来自 `AxisColor / Z` 的高度色带，低处为红／橙色。膨胀层沿用向上
+  0.1 m、向下 0.4 m 的原有配置，底部体素也会被着成橙红色。两层各自自动
+  计算高度范围，所以同一高度在两层中可能颜色不同，范围变化也会改变颜色。
+  颜色编码的是高度；是否占用由话题中的点和膨胀缓冲表示。
+
+本轮显示修复只改旧帧保留时间；10 m × 10 m 窗口、5 cm 栅格及原有颜色配置
+保持原值。
 
 ## 手动目标失败恢复
 

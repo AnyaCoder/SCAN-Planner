@@ -32,11 +32,11 @@ from geometry_msgs.msg import (
     PoseWithCovarianceStamped,
     Twist,
 )
-from nav_msgs.msg import OccupancyGrid, Odometry, Path
+from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import JointState, PointCloud2
 from std_msgs.msg import Bool, Float32, String
 from tf2_msgs.msg import TFMessage
-from visualization_msgs.msg import Marker, MarkerArray
+from visualization_msgs.msg import Marker
 
 
 MAGIC = b"SCWB"
@@ -89,10 +89,6 @@ UPLINK = [
     Topic("/planning/turn_check_result", "std_msgs/msg/String", String, "reliable"),
     Topic("/planning/cautious_mode", "std_msgs/msg/Bool", Bool, "latched"),
     Topic("/planning/candidates", "std_msgs/msg/String", String, "reliable"),
-    Topic("/planning/local_centerline", "nav_msgs/msg/Path", Path, "reliable"),
-    Topic("/planning/centerline_branches", "visualization_msgs/msg/MarkerArray", MarkerArray, "reliable"),
-    Topic("/planning/centerline_status", "std_msgs/msg/String", String, "reliable"),
-    Topic("/planning/local_free_space", "nav_msgs/msg/OccupancyGrid", OccupancyGrid, "reliable", 0.20, True),
     Topic("/grid_map/occupancy", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.50),
     Topic(
         "/grid_map/occupancy_inflate",
@@ -332,9 +328,6 @@ def shift_message_time(message, delta_s):
     if hasattr(message, "poses"):
         for pose in message.poses:
             shift_stamp(pose.header.stamp, delta_s)
-    if hasattr(message, "markers"):
-        for marker in message.markers:
-            shift_message_time(marker, delta_s)
 
 
 def clock_value(payload):

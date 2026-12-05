@@ -7,7 +7,6 @@
 #include <iostream>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
-#include <nav_msgs/msg/occupancy_grid.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <std_msgs/msg/bool.hpp>
@@ -16,8 +15,6 @@
 #include <std_msgs/msg/string.hpp>
 #include <vector>
 #include <visualization_msgs/msg/marker.hpp>
-#include <visualization_msgs/msg/marker_array.hpp>
-#include <plan_env/local_centerline.h>
 
 #include <bspline_opt/bspline_optimizer.h>
 #include <istream>
@@ -129,16 +126,6 @@ namespace scan_planner
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr cancel_execution_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr turn_check_pub_;
     rclcpp::Publisher<std_msgs::msg::String>::SharedPtr candidates_pub_;
-    void initLocalCenterline();
-    void updateLocalCenterline();
-    CenterlineOptions centerline_options_;
-    double centerline_stale_timeout_{0.5};
-    std::vector<Eigen::Vector2d> previous_centerline_;
-    rclcpp::TimerBase::SharedPtr centerline_timer_;
-    rclcpp::Publisher<nav_msgs::msg::OccupancyGrid>::SharedPtr local_free_space_pub_;
-    rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr centerline_path_pub_;
-    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr centerline_branches_pub_;
-    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr centerline_status_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr execute_turn_pub_;
     bool mission_turn_{false};
     double mission_yaw_{0.0};
