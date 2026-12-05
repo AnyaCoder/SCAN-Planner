@@ -324,9 +324,11 @@ the recorder ignores clicks whose frame is not `world` or `map`.
 
 # Dense PCD save
 
-`fast_lio_dense_map_save.patch` appends every registered LiDAR frame to a dense
-save buffer, then voxel-downsamples once at save time. The path and leaf size
-are configured in `mid360_fastlio.yaml`:
+`fast_lio_dense_map_save.patch` merges registered LiDAR returns into
+voxels as they arrive. Each voxel stores a point count and weighted centroid
+for XYZ and intensity. Repeated scans of the same voxels do not add stored
+points. The path and positive voxel size are configured in
+`mid360_fastlio.yaml`:
 
 ```yaml
 map_file_path: "/home/unitree/SCAN-Planner/maps/go2_scan.pcd"
@@ -338,10 +340,12 @@ pcd_save:
 To save the dense map together with the path points while the stack is still
 running, use `save_relocalization_bundle.sh` as described above.
 
-Set `SCAN_SAVE_MAP_ON_STOP=1` to save the raw dense map before
+Set `SCAN_SAVE_MAP_ON_STOP=1` to save the accumulated map before
 `stop_scan_stack.sh` stops FAST-LIO2. Saving is disabled by default to avoid
-writing a large PCD on every restart. Longer scans use more RAM until the final
-voxel filter runs.
+writing a large PCD on every restart. Saving exports a snapshot without clearing
+the accumulated map. Memory use grows with newly observed voxels, rather than
+with every repeated scan; exploring more space still increases the saved map.
+The navigation window, grid resolution, and FAST-LIO matching map are unchanged.
 
 Reference DDS configurations:
 

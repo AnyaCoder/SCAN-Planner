@@ -46,4 +46,3 @@
     pcd_save:
       pcd_save_en: true
       voxel_size: 0.05
-      interval: -1
