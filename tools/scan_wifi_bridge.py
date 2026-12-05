@@ -87,6 +87,7 @@ UPLINK = [
         "latched",
     ),
     Topic("/planning/turn_check_result", "std_msgs/msg/String", String, "reliable"),
+    Topic("/planning/cautious_mode", "std_msgs/msg/Bool", Bool, "latched"),
     Topic("/planning/candidates", "std_msgs/msg/String", String, "reliable"),
     Topic("/grid_map/occupancy", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.50),
     Topic(
@@ -99,7 +100,7 @@ UPLINK = [
     ),
     Topic("/grid_map/sliding_map_bbox", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/goal_point", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
-    Topic("/self_inflation", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
+    Topic("/self_inflation", "visualization_msgs/msg/Marker", Marker, "reliable", 0.10),
     Topic("/global_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/optimal_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/quad_0/path", "nav_msgs/msg/Path", Path, "reliable", 0.20),
@@ -219,15 +220,17 @@ class ClientSession:
     def accepts(self, topic):
         return self.subscriptions is None or topic in self.subscriptions
 
-    def offer(self, item):
+    def offer(self, item, key=None):
         topic = item[0]
         if not self.accepts(topic):
             return
+        if key is None:
+            key = topic
         with self._condition:
             if self.stop_event.is_set():
                 return
-            self._pending[topic] = item
-            self._pending.move_to_end(topic)
+            self._pending[key] = item
+            self._pending.move_to_end(key)
             self._condition.notify()
 
     def pop(self, timeout):
@@ -296,14 +299,15 @@ class FrameStore:
             and (persistent or now - timestamp <= self.SNAPSHOT_MAX_AGE)
         ]
 
-    def push(self, item, persistent=False):
-        topic = item[0]
+    def push(self, item, persistent=False, key=None):
+        if key is None:
+            key = item[0]
         with self._lock:
-            self._latest[topic] = (time.monotonic(), item, persistent)
-            self._latest.move_to_end(topic)
+            self._latest[key] = (time.monotonic(), item, persistent)
+            self._latest.move_to_end(key)
             sessions = tuple(self._sessions)
         for session in sessions:
-            session.offer(item)
+            session.offer(item, key)
 
 
 def shift_stamp(stamp, delta_s):
@@ -398,10 +402,12 @@ class ServerNode(Node):
         persistent = spec.profile == "latched"
         if not persistent and not self.store.wants(spec.name):
             return
+        # A Marker topic can contain multiple independent objects per update.
+        key = (spec.name, msg.ns, msg.id) if isinstance(msg, Marker) else spec.name
         now = time.monotonic()
-        if spec.interval > 0.0 and now - self.last_emit.get(spec.name, 0.0) < spec.interval:
+        if spec.interval > 0.0 and now - self.last_emit.get(key, 0.0) < spec.interval:
             return
-        self.last_emit[spec.name] = now
+        self.last_emit[key] = now
         try:
             item = (
                 spec.name,
@@ -409,7 +415,7 @@ class ServerNode(Node):
                 serialize_message(msg),
                 spec.compress,
             )
-            self.store.push(item, persistent)
+            self.store.push(item, persistent, key)
         except Exception:
             self.get_logger().error("serialize failed for %s\n%s" % (spec.name, traceback.format_exc()))
 
@@ -602,7 +608,10 @@ class ClientNode(Node):
         if publisher is None:
             spec = next((item for item in UPLINK if item.name == topic), None)
             profile = spec.profile if spec is not None else "reliable"
-            publisher = self.create_publisher(message_cls, topic, output_qos(profile))
+            qos = output_qos(profile)
+            if message_cls is Marker:
+                qos.depth = 10
+            publisher = self.create_publisher(message_cls, topic, qos)
             self._topic_publishers[topic] = publisher
         message = deserialize_message(payload, message_cls)
         shift_message_time(message, -self._clock_offset)
