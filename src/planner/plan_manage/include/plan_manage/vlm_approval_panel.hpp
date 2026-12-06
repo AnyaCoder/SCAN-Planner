@@ -5,20 +5,20 @@
 #include <mutex>
 #include <string>
 
-#include <QImage>
+#include <QByteArray>
 #include <QCheckBox>
 #include <QLabel>
 #include <QLineEdit>
+#include <QNetworkAccessManager>
 #include <QPushButton>
-#include <QSize>
 #include <QString>
 #include <QTextEdit>
 #include <QTimer>
+#include <QUrl>
 
 #include <json/json.h>
 #include <rclcpp/rclcpp.hpp>
 #include <rviz_common/panel.hpp>
-#include <sensor_msgs/msg/image.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/bool.hpp>
 
@@ -41,16 +41,21 @@ private Q_SLOTS:
   void stopMission();
   void restartMission();
   void refreshStatus();
-  void topdownCallback(
-    const sensor_msgs::msg::Image::ConstSharedPtr msg);
   void streamCallback(
     const std_msgs::msg::String::ConstSharedPtr msg);
+  void requestVisualJev();
+  void refreshVisualJevHealth();
 
 private:
   void publishCommand(const std::string & command);
   void publishMissionCommand(const Json::Value & command);
   void refreshMedia();
   void refreshProFocus(const Json::Value & status);
+  void setVisualJevStatus(const QString & text, bool ready = false);
+  void submitVisualJev(const QByteArray & image_jpeg);
+  const QUrl visual_jev_decide_url_;
+  const QUrl front_camera_url_;
+  QNetworkAccessManager * visual_jev_network_{nullptr};
   const bool profocus_;
 
   QLabel * status_label_{nullptr};
@@ -61,7 +66,14 @@ private:
   bool cautious_mode_{true};
   QLabel * mission_label_{nullptr};
   QLineEdit * instruction_edit_{nullptr};
-  QLabel * topdown_label_{nullptr};
+  QLineEdit * visual_jev_question_edit_{nullptr};
+  QLineEdit * visual_jev_options_edit_{nullptr};
+  QLabel * visual_jev_status_label_{nullptr};
+  QTextEdit * visual_jev_result_view_{nullptr};
+  QPushButton * visual_jev_request_button_{nullptr};
+  QTimer * visual_jev_health_timer_{nullptr};
+  bool visual_jev_request_active_{false};
+  bool visual_jev_health_active_{false};
   QTextEdit * stream_view_{nullptr};
   QPushButton * approve_button_{nullptr};
   QPushButton * reselect_button_{nullptr};
@@ -75,7 +87,6 @@ private:
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr mission_approval_pub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr status_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr mission_status_sub_;
-  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr topdown_sub_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr stream_sub_;
   std::mutex status_mutex_;
   std::string latest_status_;
@@ -83,9 +94,6 @@ private:
   bool approve_mission_backtrack_{false};
   std::string mission_candidate_id_;
   std::mutex media_mutex_;
-  QImage latest_topdown_;
-  bool topdown_dirty_{false};
-  QSize rendered_topdown_size_;
   bool clear_stream_{false};
   std::deque<QString> stream_chunks_;
 };

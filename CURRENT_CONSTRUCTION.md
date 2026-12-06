@@ -1,6 +1,71 @@
 # 当前施工：长程任务导航
 
-更新日期：2026-12-05
+更新日期：2026-12-06
+
+## Visual Jev 4B INT4 机载部署与加速
+
+工作站启动 SCAN 服务时会在前置相机启用的情况下自动启动 A4000 上的
+TensorRT W4A16 整图服务。RViz 右侧复用审批面板，移除俯视图区域，增加
+问题/候选编辑；按需从 Go2 前置相机抓取 JPEG 并发送给 A4000，显示 Jev
+判断与概率。左侧已有 Front Camera 显示保留，右侧不再显示相机画面。
+判断只显示结果，不下发导航或运动指令。
+
+固定社区 ONNX 模型 revision `4e63cd761843e2d7cff49dc222823a7abcfd7f5f`，
+原始文件完成 SHA-256 校验并部署 Go2。Node/ONNX Runtime CPU 服务在机载
+8771 端口完成前相机两个问题的问答，端到端 30.846 秒。实机系统读取为
+L4T R35.3.1、CUDA 11.4.315、TensorRT 8.5.0.2。
+
+指定的 implicitcue 环境与 `~/tensorrt_lab/visual_jev/` 已跑通完整 GPU 引擎。
+默认构建保留打包 INT4 文本权重，融合核在寄存器中解包、缩放，再做 FP16 Tensor
+Core 乘法与 FP32 累加；没有整层 FP16 文本权重缓存。文本引擎 2.06 GB，视觉、
+文本和选项读出合并的一次调用整图为 2.92 GB。FP16 分段基线文本为 7.30 GB、
+视觉约 0.85 GB。归一化插件使用 FP32 残差和平方归约，修复 FP16
+溢出导致整行 hidden state 归零。视觉单图循环展开为注意力，按 `[1,20,36]`
+网格编译。默认服务一次 enqueue 完成视觉、全部问题和读出，重放整张 CUDA Graph；
+Node 只收候选概率与 logits。其他视觉网格使用原 CPU 图。
+
+A4000 / TensorRT 10.13.3.9 上，同一保存相机图的视觉塔约 11.5 ms、234-token
+前缀约 49 ms、101-token 双题打包约 28 ms，GPU 计算合计约 89 ms。
+相同量化来源 FP16 权重的 HF Torch 2.8 / SDPA / CUDA Graph 对照为前缀
+53.59 ms、双题 32.50 ms，TRT 解码延迟降低约一成。完整 JPEG→HTTP 热运行
+约半秒，两题答案与原始 CPU 一致，概率最大差异 0.00450。
+
+新 W4A16 完整图 GPU 热运行约 94 ms、含传输约 110 ms，JPEG→HTTP 七轮首轮
+0.730 秒、其余 0.310–0.414 秒，中位 0.389 秒。两题答案一致，概率最大差异
+0.00402。1、2、4、32 题均一次调用；改第二题不影响第一题，改图像会改变输出。
+新增 50 项 Q4 回归通过，覆盖负 scale、实际矩阵、动态 M 与 Graph 重放。
+FP16 embedding 改查表，实际模型输入与旧路径逐字节一致。额外 K/N 分块未带来
+收益，实验配置已移除。新 Q4 插件通过 TRT 8.5 头文件、CUDA 11.8 / SM87 编译。
+进一步用 CUDA 11.4.152 与 TRT 8.5 头文件编译 SM87，新 Q4 插件通过，
+与 Go2 CUDA 11.4 版本线一致。相同 embedding 查表下，分段 FP16 服务热运行
+中位数为 504.0 ms，整图为 388.5 ms，降低约 23%。
+安装 Ruff 0.17.6 与 Black 26.10.1，23 个相关 Python 文件完成格式整理并通过
+静态检查；去掉未使用导入与变量，将基准中的循环回调显式绑定到当前张量。
+整理后 50 项 Q4 与 5 项注意力对照通过，整图候选概率与整理前逐值一致；
+HTTP 热运行复测中位数 398 ms，1、2、4、32 题仍均为一次调用。
+
+追加常驻服务的 100 次连续测量：32 张原始 Go2 相机图、五组问题，每次两题，
+100 组不重复图像／问题配对。预热 20 次后连续串行请求，成功 100/100、Graph
+重放 100/100；端到端中位数 565 ms、P95 574.30 ms、P99 601.83 ms，GPU
+中位数 93.99 ms。第 77 次出现 2169 ms 长尾，CPU 预处理 1458.21 ms、GPU
+95.79 ms，保留于统计。前、后 20 次中位数为 567/562 ms。97 次原图为
+1920×1080，3 次为 1280×720。报告与逐次记录在
+`debug/visual_jev/stress_100_results/`；新增基准通过 Ruff/Black，分位数与 NumPy 交叉核对。
+
+INT4 打包插件保留首次解包缓存与 cuBLAS 路径；原慢 WMMA 实验移至 debug。
+26 组 INT4、36 组归一化、8 组 Graph/设备引用回归通过。两个插件通过 TRT 8.5
+头文件与 CUDA 11.8 / SM87 编译。GQA 去掉四倍 KV Tile，问题使用块状注意力打包，
+KV 常驻 GPU，桥复用设备缓冲和 CUDA Graph。CPU 默认逐题。服务按 HTTP、模型、
+决策和 TRT 桥分工，图像占位 embedding 直接填视觉特征，输入与原路径逐字节一致。
+
+机器人电池耗尽后尚未运行这版完整机载 GPU 引擎，A4000 结果单独记录。
+Visual Jev 的测试与基准统一放在 `debug/tests/visual_jev/`。机载构建在工作站生成
+Q4 ONNX 样例，再由 Go2 的 TensorRT 8.5 编译并执行 50 项 Q4 动态形状和 CUDA Graph
+回归；运行侧只依赖 TensorRT、CUDA 与 NumPy。
+Go2 构建入口为 `tools/build_visual_jev_trt.sh`；当前 A4000 服务入口为
+`tools/start_visual_jev_a4000.sh`，Go2 独立服务入口为 `tools/start_visual_jev.sh`。
+详细记录见
+[perception/visual_jev/README.md](perception/visual_jev/README.md)。
 
 ## FAST-LIO 内存增长修复
 

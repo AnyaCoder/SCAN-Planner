@@ -3,7 +3,13 @@
 
 # Keep the Wi-Fi address in one place. Override GO2_HOST for an SSH alias and
 # GO2_WIFI_HOST when the workstation uses the robot's direct hotspot instead.
-export GO2_WIFI_HOST=${GO2_WIFI_HOST:-192.168.77.2}
+if [[ -n ${GO2_WIFI_HOST:-} ]]; then
+  export GO2_WIFI_HOST
+elif [[ ${GO2_HOST:-} =~ @([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+  export GO2_WIFI_HOST=${BASH_REMATCH[1]}
+else
+  export GO2_WIFI_HOST=192.168.76.1
+fi
 GO2_HOST=${GO2_HOST:-unitree@$GO2_WIFI_HOST}
 
 start_llama_tunnel() {

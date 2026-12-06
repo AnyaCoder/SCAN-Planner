@@ -5,6 +5,7 @@
 /devel/
 /.colcon/
 /compile_commands.json
+/symlink_install_manifest.txt
 /thirdparty/glm/
 
 # ROS runtime state
@@ -15,6 +16,7 @@
 *.mcap
 /debug/pointcloud_views/
 /debug/calibration/
+/debug/visual_jev/
 
 # Local perception models and runtime environments
 /perception/.venv/
@@ -27,6 +29,8 @@
 /perception/*.engine
 /perception/data/
 /perception/wheels/
+/perception/visual_jev/node_modules/
+/perception/visual_jev/runtime/
 /perception/yolo_trt/build/
 /perception/clip_trt/build/
 

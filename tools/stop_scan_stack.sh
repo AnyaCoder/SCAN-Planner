@@ -10,6 +10,8 @@ REMOTE_GRAPH_WS=${SCAN_REMOTE_GRAPH_WS:-/unitree/module/graph_pid_ws}
 REMOTE_FASTLIO_WS=${SCAN_REMOTE_FASTLIO_WS:-$REMOTE_HOME/fastlio_ws}
 REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds.xml}
 SAVE_MAP_ON_STOP=${SCAN_SAVE_MAP_ON_STOP:-0}
+KEEP_VLM_SERVICES=${SCAN_KEEP_VLM_SERVICES:-0}
+KEEP_VISUAL_JEV=${SCAN_KEEP_VISUAL_JEV:-0}
 remote_stop_group() {
   local name=$1
   local pattern=$2
@@ -94,15 +96,26 @@ printf '停止工作站语义分割...\n'
 "$SCRIPT_DIR/stop_semantic_scene.sh"
 
 printf '停止工作站 VLM 节点...\n'
-stop_local_pgids "Mission Manager" 'mission_manager\.py'
-stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py'
-stop_local_pgids "llama.cpp SSH tunnel" \
-  'ssh .* -L 8001:127\.0\.0\.1:8001 AnyaCoder@10\.126\.62\.90'
+if [[ "$KEEP_VLM_SERVICES" == "1" ]]; then
+  printf '  保留 VLM、Mission Manager 和 llama.cpp 隧道\n'
+else
+  stop_local_pgids "Mission Manager" 'mission_manager\.py'
+  stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py'
+  stop_local_pgids "llama.cpp SSH tunnel" \
+    'ssh .* -L 8001:127\.0\.0\.1:8001 AnyaCoder@10\.126\.62\.90'
+fi
 
 printf '停止 Go2 服务...\n'
 if ! ssh -o ConnectTimeout=5 "$GO2_HOST" true; then
   printf '错误: 无法 SSH 连接 %s；远端服务未清理\n' "$GO2_HOST" >&2
   exit 1
+fi
+
+if [[ "$KEEP_VISUAL_JEV" == "1" ]]; then
+  printf '保留 Visual Jev 服务。\n'
+else
+  GO2_WIFI_HOST="$GO2_WIFI_HOST" "$SCRIPT_DIR/start_visual_jev.sh" --stop || true
+  "$SCRIPT_DIR/start_visual_jev_a4000.sh" --stop || true
 fi
 
 # 先从可视化开始，再按依赖顺序停止规划、bridge、LIO 和雷达驱动。

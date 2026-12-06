@@ -1,0 +1,15 @@
+{
+  "state": "The image is the current view from a Go2 robot's front camera.",
+  "questions": {
+    "scene": {
+      "type": "choice",
+      "instructions": "Which description best matches the visible scene?",
+      "criteria": {"office": "an office or workspace", "corridor": "a hallway or corridor", "outdoor": "an outdoor area", "other": "another scene"}
+    },
+    "person": {
+      "type": "choice",
+      "instructions": "Is a person visible in the image?",
+      "criteria": {"yes": null, "no": null}
+    }
+  }
+}

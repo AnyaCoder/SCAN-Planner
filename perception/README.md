@@ -1,12 +1,19 @@
 # Go2 语义感知试验
 
+Visual Jev 4B INT4 的机载服务、TensorRT 8.5 自定义算子、性能修改和实测记录
+见 [visual_jev/README.md](visual_jev/README.md)。原始 CPU 路径已完成 Go2
+相机问答；A4000 已跑通一次调用的 W4A16 整图，打包 INT4 文本、FP16 视觉与
+选项读出共用一个 2.92 GB 引擎。GPU 计算约 94 ms，含传输约 110 ms，
+JPEG→HTTP 热运行约 0.31–0.41 秒。1、2、4、32 题都一次调用，新增 50 项 Q4
+回归通过。Go2 TensorRT 8.5 完整引擎及机载耗时待上电验证。
+
 ## 相机
 
 Go2 前置相机由现有只读服务提供：
 
 ```text
 Go2 本机:      http://127.0.0.1:8765/frame.jpg
-工作站访问:    http://192.168.77.2:8765/frame.jpg
+工作站访问:    http://192.168.76.1:8765/frame.jpg
 ```
 
 实际输出为 `1280x720`、约 `5 Hz` 的 JPEG。服务只调用 `VideoClient.GetImageSample()`，不涉及运动接口。
@@ -150,11 +157,11 @@ engine 必须在 Go2 上构建，不能复制工作站 x86 的产物：
 
 ```bash
 scp perception/models/yolo_world/yolov8s_worldv2_indoor.onnx \
-  go2-wifi:/home/unitree/SCAN-Planner/perception/models/yolo_world/
+  unitree@192.168.76.1:/home/unitree/SCAN-Planner/perception/models/yolo_world/
 scp perception/yolo_world/classes.txt \
-  go2-wifi:/home/unitree/SCAN-Planner/perception/engines/yolov8s_worldv2_indoor.classes.txt
+  unitree@192.168.76.1:/home/unitree/SCAN-Planner/perception/engines/yolov8s_worldv2_indoor.classes.txt
 
-ssh go2-wifi
+ssh unitree@192.168.76.1
 /usr/src/tensorrt/bin/trtexec \
   --onnx=/home/unitree/SCAN-Planner/perception/models/yolo_world/yolov8s_worldv2_indoor.onnx \
   --saveEngine=/home/unitree/SCAN-Planner/perception/engines/yolov8s_worldv2_indoor_fp16.engine \

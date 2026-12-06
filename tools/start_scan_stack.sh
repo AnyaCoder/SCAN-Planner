@@ -39,6 +39,10 @@ LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 REMOTE_PYTHON_EXECUTABLE=${SCAN_REMOTE_PYTHON:-/usr/bin/python3}
 BRIDGE_PORT=${SCAN_BRIDGE_PORT:-9000}
 BRIDGE_ALLOWED_CLIENTS=${SCAN_BRIDGE_ALLOW_CLIENT:-}
+VISUAL_JEV_HOST=${SCAN_VISUAL_JEV_HOST:-10.126.56.7}
+VISUAL_JEV_SERVER_HOST=${SCAN_VISUAL_JEV_SERVER_HOST:-AnyaCoder@10.126.56.7}
+VISUAL_JEV_GPU=${SCAN_VISUAL_JEV_GPU:-0}
+VISUAL_JEV_PORT=${SCAN_VISUAL_JEV_PORT:-8771}
 
 export ROS_DOMAIN_ID
 
@@ -365,7 +369,7 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_BRIDGE_PORT=9000                工作站与 Go2 的 TCP 桥端口
   SCAN_BRIDGE_ALLOW_CLIENT=...         允许接入 Go2 TCP 桥的客户端 IP，以逗号分隔
   GO2_HOST=...                         SSH 目标，默认 unitree@$GO2_WIFI_HOST
-  GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.77.2
+  GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.76.1
 EOF
       exit 0
       ;;
@@ -453,6 +457,11 @@ if (( CAMERA_ENABLED == 1 )); then
   else
     printf '警告: 前置相机暂未出图，检查 Go2 的 %s\n' "$CAMERA_URL" >&2
   fi
+  printf '启动 A4000 Visual Jev（TensorRT W4A16 整图，GPU %s）\n' "$VISUAL_JEV_GPU"
+  VISUAL_JEV_SERVER_HOST="$VISUAL_JEV_SERVER_HOST" \
+    VISUAL_JEV_HOST="$VISUAL_JEV_HOST" VISUAL_JEV_GPU="$VISUAL_JEV_GPU" \
+    VISUAL_JEV_PORT="$VISUAL_JEV_PORT" \
+    "$SCRIPT_DIR/start_visual_jev_a4000.sh" || die "A4000 TensorRT Visual Jev 未就绪"
 fi
 if (( YOLO_ENABLED == 1 )); then
   if (( CAMERA_ENABLED == 1 )); then
@@ -472,7 +481,8 @@ if (( SEMANTIC_ENABLED == 1 )); then
 fi
 if (( VLM_ENABLED == 1 )); then
   if (( CAMERA_ENABLED == 1 )); then
-    if ! "$SCRIPT_DIR/start_vlm_pixel_shadow.sh"; then
+    if ! SCAN_REMOTE_SSH="$GO2_HOST" SCAN_REMOTE_ROOT="$REMOTE_ROOT" \
+        "$SCRIPT_DIR/start_vlm_pixel_shadow.sh"; then
       printf '警告: VLM 未启动；Front Camera 叠加图可能不可用。\n' >&2
     fi
   else
@@ -539,6 +549,8 @@ else
 fi
 
 printf '\n[8/8] 打开工作站 RViz\n'
+export VISUAL_JEV_HOST VISUAL_JEV_PORT GO2_WIFI_HOST
+export SCAN_CAMERA_URL=$CAMERA_URL
 printf '启动完成。远端日志:\n'
 printf '  ssh %s tail -f %s/{livox,fastlio,bridge,scan,cmd_vel_sport}.log\n' "$GO2_HOST" "$REMOTE_LOG_DIR"
 printf '本地 TCP 桥日志: %s/wifi_bridge.log\n' "$LOCAL_LOG_DIR"
