@@ -4,9 +4,9 @@ set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 LOCAL_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
-REMOTE_SSH=${SCAN_REMOTE_SSH:-go2-wifi}
+REMOTE_SSH=${SCAN_REMOTE_SSH:-${GO2_HOST:-unitree@192.168.76.1}}
 REMOTE_ROOT=${SCAN_REMOTE_ROOT:-/home/unitree/SCAN-Planner}
-GO2_WIFI_HOST=${GO2_WIFI_HOST:-192.168.77.2}
+GO2_WIFI_HOST=${GO2_WIFI_HOST:-192.168.76.1}
 CAMERA_URL=${SCAN_CAMERA_URL:-http://$GO2_WIFI_HOST:8765/frame.jpg}
 OUTPUT_DIR=$LOCAL_ROOT/debug/pointcloud_views
 REMOTE_OUTPUT_DIR=$REMOTE_ROOT/debug/pointcloud_views

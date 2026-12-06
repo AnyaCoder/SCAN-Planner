@@ -1,7 +1,7 @@
 # ProFocus · Go2 办公室导航
 
 从 `~/SCAN-Planner/foxy_ws` 运行。Go2 连接工作站 USB 网卡的 `Go2-PC` 热点，
-SSH 到 `192.168.77.2`。工作站和 Go2 均需编译更新后的 Foxy `scan_planner`。
+SSH 到 `192.168.76.1`。工作站和 Go2 均需编译更新后的 Foxy `scan_planner`。
 Go2 的 `~/SCAN-Planner/perception/engines/depth_anything_v2_indoor_small_fp16.engine`
 使用 TensorRT 8.5 为本机编译，输入是 `pixel_values`，输出是 `predicted_depth`。
 

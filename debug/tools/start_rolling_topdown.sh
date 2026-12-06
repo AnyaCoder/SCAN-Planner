@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-REMOTE_SSH=${SCAN_REMOTE_SSH:-go2-wifi}
+REMOTE_SSH=${SCAN_REMOTE_SSH:-${GO2_HOST:-unitree@192.168.76.1}}
 REMOTE_ROOT=${SCAN_REMOTE_ROOT:-/home/unitree/SCAN-Planner}
 REMOTE_OUTPUT_DIR=$REMOTE_ROOT/debug/pointcloud_views
 REMOTE_TOOLS_DIR=$REMOTE_ROOT/debug/tools

@@ -86,7 +86,7 @@ On the workstation:
 
 ```bash
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.2 --port 9000
+  --client --host 192.168.76.1 --port 9000
 ```
 
 The bridge keeps only the newest sample per topic, rejects stale backlogs, and
@@ -102,16 +102,16 @@ Each client can limit the uplink topics it receives:
 ```bash
 # Full SCAN visualization, the default
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.2 --port 9000
+  --client --host 192.168.76.1 --port 9000
 
 # Point cloud and pose only
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.2 --port 9000 \
+  --client --host 192.168.76.1 --port 9000 \
   --topics /LIO/clouds_lidar,/LIO/odom_vehicle,/tf,/tf_static
 
 # Control/downlink only; receive no uplink topics
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.77.2 --port 9000 --topics none
+  --client --host 192.168.76.1 --port 9000 --topics none
 ```
 
 The filter is negotiated during the clock handshake. Topics not requested by
@@ -124,7 +124,7 @@ use global `--compress` only on a severely bandwidth-limited link.
 `start_scan_stack.sh` starts and stops both ends automatically.
 
 The workstation pulls the Go2 front camera directly from
-`http://192.168.77.2:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
+`http://192.168.76.1:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
 the robot or passing camera frames through the state bridge. A separate
 `front_camera_relay.py` process publishes `CompressedImage`, then the C++
 `image_transport republish` node decodes it to

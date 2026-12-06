@@ -28,7 +28,7 @@ def _start_rviz(context):
             ("/go2/front_camera/vlm_point_overlay", "/profocus/camera_overlay"),
         ]
         if selection in ("real", "go2"):
-            host = os.environ.get("GO2_WIFI_HOST", "192.168.77.2")
+            host = os.environ.get("GO2_WIFI_HOST", "192.168.76.1")
             camera = os.environ.get("SCAN_CAMERA_TOPIC", "/go2/front_camera/image_raw")
             profocus_root = os.path.join(share, "ProFocus")
             python_path = os.pathsep.join(filter(None, [profocus_root, os.environ.get("PYTHONPATH")]))

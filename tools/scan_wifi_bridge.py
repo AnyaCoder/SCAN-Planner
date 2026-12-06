@@ -711,7 +711,7 @@ def main():
     mode.add_argument("--client", action="store_true")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument(
-        "--host", default=os.environ.get("GO2_WIFI_HOST", "192.168.77.2")
+        "--host", default=os.environ.get("GO2_WIFI_HOST", "192.168.76.1")
     )
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument(

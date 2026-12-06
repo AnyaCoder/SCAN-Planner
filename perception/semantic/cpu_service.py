@@ -66,7 +66,7 @@ def main():
     parser.add_argument(
         "--url",
         default="http://%s:8765/frame.jpg"
-        % os.environ.get("GO2_WIFI_HOST", "192.168.77.2"),
+        % os.environ.get("GO2_WIFI_HOST", "192.168.76.1"),
     )
     parser.add_argument(
         "--model",
