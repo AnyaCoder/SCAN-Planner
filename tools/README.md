@@ -96,6 +96,11 @@ latest-value queue, so a slow client drops old frames without blocking another
 client. A non-latched topic is serialized only while at least one connected
 client subscribes to it, so the bridge does not spend Go2 CPU building frames
 that no one will receive.
+The default server accepts clients without an IP filter. Set
+`SCAN_BRIDGE_ALLOW_CLIENT` only when restricting access; list every workstation
+IP separated by commas so each operator can connect to the same server.
+Stopping one workstation's Scan stack leaves this shared Go2 bridge available
+for other connected workstations; each station stops only its local client.
 
 Each client can limit the uplink topics it receives:
 

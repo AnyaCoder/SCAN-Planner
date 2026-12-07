@@ -124,8 +124,7 @@ remote_stop_group "Monocular depth" 'mono_depth_server\.py'
 remote_stop_group "YOLO detector" '[y]olo_trt'
 remote_stop_group "RViz (Go2)" \
   'rviz2 .*default.*\.rviz|ros2 launch scan_planner rviz\.launch\.py'
-remote_stop_group "Wi-Fi TCP server" \
-  'scan_wifi_bridge\.py --server'
+printf '保留 Go2 共享多客户端 Wi-Fi 桥，供其他工作站继续使用。\n'
 remote_stop_group "旧 Wi-Fi DDS relay" \
   'native_wifi_relay_cpp\.new --(source|wifi)'
 remote_stop_group "SCAN-Planner" \
