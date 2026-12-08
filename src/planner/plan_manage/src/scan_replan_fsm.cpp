@@ -151,8 +151,6 @@ namespace scan_planner
         [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) {
           if (msg->width > 0 && msg->height > 0) last_cloud_at_ = node_->now();
         });
-    turn_check_pub_ = node_->create_publisher<std_msgs::msg::String>("planning/turn_check_result", 10);
-    candidates_pub_ = node_->create_publisher<std_msgs::msg::String>("planning/candidates", 10);
     execute_turn_pub_ = node_->create_publisher<std_msgs::msg::Float64>("planning/execute_turn", 10);
     cancel_execution_pub_ = node_->create_publisher<std_msgs::msg::Bool>("planning/cancel_execution", 10);
     self_inflation_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>(
@@ -1045,12 +1043,6 @@ namespace scan_planner
       if (have_target_ && exec_state_ == EXEC_TRAJ)
         changeFSMExecState(REPLAN_TRAJ, "CAUTIOUS_MODE");
     }
-    else if (command == "reachable_neighbors")
-    {
-      uint64_t request_id;
-      if (input >> request_id)
-        publishReachableNeighbors(request_id, input);
-    }
     else if (command == "lease" || command == "cancel")
     {
       std::string goal_id;
@@ -1088,21 +1080,6 @@ namespace scan_planner
       target.data = mission_yaw_;
       execute_turn_pub_->publish(target);
       publishNavigationStatus("goal_accepted", "Executing requested heading");
-    }
-    else if (command == "check_turn")
-    {
-      uint64_t request_id;
-      double angle_deg;
-      if (!(input >> request_id >> angle_deg) || !std::isfinite(angle_deg) ||
-          std::abs(angle_deg) > 360.0)
-        return;
-      const auto reason = mission_goal_ || have_target_ || (exec_state_ != INIT && exec_state_ != WAIT_TARGET)
-          ? "SCAN is already executing a goal" : turnBlocked(angle_deg * M_PI / 180.0);
-      std_msgs::msg::String response;
-      response.data = "{\"request_id\":\"" + std::to_string(request_id) +
-          "\",\"ok\":" + (reason.empty() ? "true" : "false") +
-          ",\"reason\":\"" + reason + "\"}";
-      turn_check_pub_->publish(response);
     }
   }
 

@@ -86,9 +86,7 @@ UPLINK = [
         String,
         "latched",
     ),
-    Topic("/planning/turn_check_result", "std_msgs/msg/String", String, "reliable"),
     Topic("/planning/cautious_mode", "std_msgs/msg/Bool", Bool, "latched"),
-    Topic("/planning/candidates", "std_msgs/msg/String", String, "reliable"),
     Topic("/grid_map/occupancy", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.50),
     Topic(
         "/grid_map/occupancy_inflate",

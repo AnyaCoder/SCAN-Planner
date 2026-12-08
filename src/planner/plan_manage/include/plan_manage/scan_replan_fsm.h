@@ -124,15 +124,12 @@ namespace scan_planner
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr navigation_command_sub_;
     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr turn_cloud_sub_;
     rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr cancel_execution_pub_;
-    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr turn_check_pub_;
-    rclcpp::Publisher<std_msgs::msg::String>::SharedPtr candidates_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr execute_turn_pub_;
     bool mission_turn_{false};
     double mission_yaw_{0.0};
     rclcpp::Time turn_deadline_;
     rclcpp::Time turn_aligned_since_;
     std::string turnBlocked(double angle) const;
-    void publishReachableNeighbors(uint64_t request_id, std::istream &input);
     void finishMissionTurn(const std::string &event, const std::string &detail);
     void acceptNavigationGoal(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg, bool mission);
     void navigationCommandCallback(const std_msgs::msg::String::ConstSharedPtr &msg);
