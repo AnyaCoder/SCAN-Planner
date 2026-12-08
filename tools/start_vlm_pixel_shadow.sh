@@ -9,19 +9,20 @@ LOCAL_WS=${SCAN_LOCAL_WS:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_DDS_CONFIG=${SCAN_LOCAL_DDS_CONFIG:-$HOME/.config/ros2/cyclonedds.xml}
 PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
-SCRIPT=${SCAN_VLM_PIXEL_SCRIPT:-$LOCAL_WS/src/planner/plan_manage/scripts/vlm_pixel_shadow.py}
+JEV_NAVIGATION=${SCAN_JEV_NAVIGATION:-1}
+LEGACY_SCRIPT=$LOCAL_WS/src/planner/plan_manage/scripts/vlm_pixel_shadow.py
+JEV_SCRIPT=$LOCAL_WS/JevNavigation/node.py
+SCRIPT=${SCAN_VLM_PIXEL_SCRIPT:-$LEGACY_SCRIPT}
 MISSION_SCRIPT=${SCAN_MISSION_SCRIPT:-$LOCAL_WS/src/planner/plan_manage/scripts/mission_manager.py}
 ROLLING_TOPDOWN_SCRIPT=${SCAN_ROLLING_TOPDOWN_SCRIPT:-$LOCAL_WS/debug/tools/start_rolling_topdown.sh}
 INTERVAL=${SCAN_VLM_PIXEL_INTERVAL:-8}
 MAX_DISTANCE=${SCAN_VLM_PIXEL_MAX_DISTANCE:-4.5}
 MAX_OUTPUT_TOKENS=${SCAN_VLM_MAX_OUTPUT_TOKENS:-128}
 DRIVE=${SCAN_VLM_DRIVE:-1}
-TURN_SCRIPT=${SCAN_VLM_TURN_SCRIPT:-$LOCAL_WS/tools/run_sport_turn.sh}
-TURN_YAW_RATE=${SCAN_VLM_TURN_YAW_RATE:-1.0}
 INSPECT_YAW_RATE=${SCAN_VLM_INSPECT_YAW_RATE:-1.0}
-TURN_COMMAND_RATE=${SCAN_VLM_TURN_COMMAND_RATE:-100}
-TURN_TIMEOUT=${SCAN_VLM_TURN_TIMEOUT:-30}
 MISSION_ENABLE=${SCAN_MISSION_ENABLE:-1}
+JEV_URL=${SCAN_JEV_URL:-http://10.126.56.7:8771/decide}
+JEV_DRY_RUN=${SCAN_JEV_DRY_RUN:-0}
 API_BACKEND=${SCAN_VLM_API_BACKEND:-llama_cpp}
 API_URL=${SCAN_VLM_API_URL:-}
 API_MODEL=${SCAN_VLM_MODEL:-}
@@ -31,7 +32,11 @@ die() {
   exit 1
 }
 
-[[ -f "$SCRIPT" ]] || die "缺少 VLM 像素影子节点: $SCRIPT"
+if [[ "$JEV_NAVIGATION" == "1" && -z "${SCAN_VLM_PIXEL_SCRIPT:-}" ]]; then
+  SCRIPT=$JEV_SCRIPT
+  MISSION_ENABLE=0
+fi
+[[ -f "$SCRIPT" ]] || die "缺少导航决策节点: $SCRIPT"
 if [[ "$MISSION_ENABLE" != "0" && "$DRIVE" != "0" ]]; then
   [[ -f "$MISSION_SCRIPT" ]] || die "缺少 Mission Manager: $MISSION_SCRIPT"
 else
@@ -78,28 +83,34 @@ export LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH:-}
 "$ROLLING_TOPDOWN_SCRIPT"
 
 stop_local_pgids "VLM pixel shadow" 'vlm_pixel_shadow\.py' quiet
+stop_local_pgids "Jev navigation" 'JevNavigation/node\.py' quiet
 stop_local_pgids "Mission Manager" 'mission_manager\.py' quiet
 launcher=(
   "$PYTHON_EXECUTABLE"
   "$SCRIPT"
-  --interval "$INTERVAL"
-  --max-target-distance "$MAX_DISTANCE"
-  --max-output-tokens "$MAX_OUTPUT_TOKENS"
   --api-url "$API_URL"
   --model "$API_MODEL"
-  --turn-script "$TURN_SCRIPT"
-  --turn-yaw-rate "$TURN_YAW_RATE"
-  --inspect-yaw-rate "$INSPECT_YAW_RATE"
-  --turn-command-rate "$TURN_COMMAND_RATE"
-  --turn-timeout "$TURN_TIMEOUT"
 )
-if [[ "$API_BACKEND" == "llama_cpp" ]]; then
-  # Keep the visual decision short and prevent hidden reasoning from delaying
-  # the coordinate.
-  launcher+=(--reasoning-effort none --disable-thinking)
-fi
-if [[ "$DRIVE" != "0" ]]; then
-  launcher+=(--drive)
+if [[ "$JEV_NAVIGATION" == "1" ]]; then
+  launcher+=(--jev-url "$JEV_URL" --max-forward-distance "$MAX_DISTANCE")
+  if [[ "$JEV_DRY_RUN" == "1" || "$DRIVE" == "0" ]]; then
+    launcher+=(--dry-run)
+  fi
+else
+  launcher+=(
+    --interval "$INTERVAL"
+    --max-target-distance "$MAX_DISTANCE"
+    --max-output-tokens "$MAX_OUTPUT_TOKENS"
+    --inspect-yaw-rate "$INSPECT_YAW_RATE"
+  )
+  if [[ "$API_BACKEND" == "llama_cpp" ]]; then
+    # Keep the visual decision short and prevent hidden reasoning from delaying
+    # the coordinate.
+    launcher+=(--reasoning-effort none --disable-thinking)
+  fi
+  if [[ "$DRIVE" != "0" ]]; then
+    launcher+=(--drive)
+  fi
 fi
 launcher_command=$(printf '%q ' "${launcher[@]}")
 setsid -f bash -c \
@@ -108,7 +119,7 @@ setsid -f bash -c \
 unset VLM_API_KEY
 
 sleep 1
-pgrep -f 'vlm_pixel_shadow\.py' >/dev/null 2>&1 || {
+pgrep -f 'JevNavigation/node\.py|vlm_pixel_shadow\.py' >/dev/null 2>&1 || {
   tail -n 80 "$LOCAL_LOG_DIR/vlm_pixel_shadow.log" >&2 2>/dev/null || true
   die "VLM 像素影子节点未启动"
 }
@@ -133,6 +144,8 @@ if [[ "$MISSION_ENABLE" != "0" ]]; then
 fi
 if [[ "$DRIVE" == "0" ]]; then
   printf 'VLM 像素节点已启动（不发布运动目标）\n'
+elif [[ "$JEV_NAVIGATION" == "1" ]]; then
+  printf 'Jev 快慢导航已启动（Jev URL: %s）\n' "$JEV_URL"
 else
   printf 'VLM 节点已启动（落点或原地转向必须经 RViz 面板批准）\n'
 fi
@@ -142,4 +155,6 @@ printf '像素标注图: /go2/front_camera/vlm_point_overlay\n'
 printf '日志: %s/vlm_pixel_shadow.log\n' "$LOCAL_LOG_DIR"
 if [[ "$MISSION_ENABLE" != "0" ]]; then
   printf '任务编排: /mission/control，日志: %s/mission_manager.log\n' "$LOCAL_LOG_DIR"
+elif [[ "$JEV_NAVIGATION" == "1" ]]; then
+  printf '任务编排: /mission/control，由 JevNavigation 节点处理\n'
 fi
