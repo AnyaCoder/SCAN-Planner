@@ -1,4 +1,4 @@
-"""Exercise marker throttling and queueing without starting a ROS graph."""
+"""Exercise marker and multi-client queues without starting a ROS graph."""
 
 import importlib.util
 from pathlib import Path
@@ -69,3 +69,29 @@ def test_non_marker_topics_still_keep_only_latest_message():
     assert deserialize_message(session.pop(0)[2], String).data == "new"
     assert session.pop(0) is None
     assert len(server.store.snapshot(session)) == 1
+
+
+def test_slow_client_and_disconnect_do_not_interrupt_other_clients():
+    store = bridge.FrameStore()
+    fast = bridge.ClientSession(None, "fast", {"/LIO/clouds_lidar"})
+    slow = bridge.ClientSession(None, "slow", {"/LIO/clouds_lidar"})
+    pose_only = bridge.ClientSession(None, "pose", {"/tf"})
+    for session in (fast, slow, pose_only):
+        store.add_client(session)
+
+    def frame(value):
+        return ("/LIO/clouds_lidar", "sensor_msgs/msg/PointCloud2", value, False)
+
+    for value in (b"first", b"second"):
+        store.push(frame(value))
+        assert fast.pop(0)[2] == value
+    assert slow.pop(0)[2] == b"second"
+    assert slow.pop(0) is None
+    assert pose_only.pop(0) is None
+
+    store.remove_client(fast)
+    fast.close()
+    store.push(frame(b"after_disconnect"))
+    assert fast.pop(0) is None
+    assert slow.pop(0)[2] == b"after_disconnect"
+    assert store.wants("/LIO/clouds_lidar")

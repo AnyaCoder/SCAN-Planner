@@ -38,7 +38,6 @@ REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds
 LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 REMOTE_PYTHON_EXECUTABLE=${SCAN_REMOTE_PYTHON:-/usr/bin/python3}
 BRIDGE_PORT=${SCAN_BRIDGE_PORT:-9000}
-BRIDGE_ALLOWED_CLIENTS=${SCAN_BRIDGE_ALLOW_CLIENT:-}
 VISUAL_JEV_HOST=${SCAN_VISUAL_JEV_HOST:-10.126.56.7}
 VISUAL_JEV_SERVER_HOST=${SCAN_VISUAL_JEV_SERVER_HOST:-AnyaCoder@10.126.56.7}
 VISUAL_JEV_GPU=${SCAN_VISUAL_JEV_GPU:-0}
@@ -244,42 +243,6 @@ EOF
   remote_run "$body"
 }
 
-remote_wifi_bridge_matches_config() {
-  local pid=$1
-  local expected
-  local body
-  expected=$(printf '%q' "$BRIDGE_ALLOWED_CLIENTS")
-  body=$(cat <<EOF
-pid=$pid
-args_allow=\$(tr '\\0' '\\n' <"/proc/\$pid/cmdline" | awk 'take {print; exit} \$0 == "--allow-client" {take=1}')
-if [[ -z \$args_allow ]]; then
-  args_allow=\$(tr '\\0' '\\n' <"/proc/\$pid/environ" | sed -n 's/^SCAN_BRIDGE_ALLOW_CLIENT=//p')
-fi
-expected=$expected
-[[ \$args_allow == \$expected ]]
-EOF
-)
-  remote_run "$body" >/dev/null 2>&1
-}
-
-stop_remote_wifi_bridge() {
-  local pid=$1
-  local body
-  body=$(cat <<EOF
-pid=$pid
-if [[ -r "/proc/\$pid/cmdline" ]] && tr '\\0' ' ' <"/proc/\$pid/cmdline" | grep -q 'scan_wifi_bridge.py --server'; then
-  kill -TERM "\$pid"
-fi
-for _ in {1..10}; do
-  if ! kill -0 "\$pid" 2>/dev/null; then exit 0; fi
-  sleep 1
-done
-exit 1
-EOF
-)
-  remote_run "$body"
-}
-
 wait_for_local_log() {
   local log=$1
   local needle=$2
@@ -430,7 +393,6 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_LOCAL_WS=...                    本地仓库根目录，默认从脚本位置推导
   SCAN_REMOTE_ROOT=...                 Go2 部署目录，默认 /home/unitree/SCAN-Planner
   SCAN_BRIDGE_PORT=9000                工作站与 Go2 的 TCP 桥端口
-  SCAN_BRIDGE_ALLOW_CLIENT=...         可选客户端白名单，以逗号分隔；默认支持所有客户端
   GO2_HOST=...                         SSH 目标，默认 unitree@$GO2_WIFI_HOST
   GO2_WIFI_HOST=...                    Go2 局域网 Wi-Fi 地址，默认 192.168.76.1
 EOF
@@ -503,21 +465,15 @@ wait_for_remote_node /cmd_vel_sport_bridge 25 || \
 
 printf '[6/8] 启动 Wi-Fi TCP 状态桥\n'
 bridge_pid=$(remote_wifi_bridge_pid)
-if [[ -n "$bridge_pid" ]] && remote_wifi_bridge_matches_config "$bridge_pid"; then
+if [[ -n "$bridge_pid" ]]; then
   printf '复用 Go2 多客户端 TCP 桥（端口 %s，PID %s）\n' "$BRIDGE_PORT" "$bridge_pid"
 else
-  if [[ -n "$bridge_pid" ]]; then
-    stop_remote_wifi_bridge "$bridge_pid" || die "无法重配 Go2 TCP 桥 PID $bridge_pid"
-  fi
   WIFI_BRIDGE_COMMAND="env -u SCAN_BRIDGE_ALLOW_CLIENT $REMOTE_PYTHON_EXECUTABLE $REMOTE_ROOT/tools/scan_wifi_bridge.py --server --bind 0.0.0.0 --port $BRIDGE_PORT"
-  if [[ -n "$BRIDGE_ALLOWED_CLIENTS" ]]; then
-    WIFI_BRIDGE_COMMAND+=" --allow-client $(printf '%q' "$BRIDGE_ALLOWED_CLIENTS")"
-  fi
   start_remote wifi_bridge "$REMOTE_ROOT" "$WIFI_BRIDGE_COMMAND"
   wait_for_remote_port "$BRIDGE_PORT" 25 || \
     { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未监听端口 $BRIDGE_PORT"; }
   bridge_pid=$(remote_wifi_bridge_pid)
-  if [[ -z "$bridge_pid" ]] || ! remote_wifi_bridge_matches_config "$bridge_pid"; then
+  if [[ -z "$bridge_pid" ]]; then
     show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"
     die "Go2 多客户端 TCP 桥未按配置启动"
   fi

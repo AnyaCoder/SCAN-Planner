@@ -527,10 +527,6 @@ def run_server(args):
                 conn, peer = server.accept()
             except socket.timeout:
                 continue
-            if args.allow_client and peer[0] not in args.allow_client:
-                node.get_logger().warning("Rejecting bridge client %s" % (peer[0],))
-                conn.close()
-                continue
             client_threads = {thread for thread in client_threads if thread.is_alive()}
             thread = threading.Thread(
                 target=serve_connection,
@@ -714,10 +710,8 @@ def main():
         "--host", default=os.environ.get("GO2_WIFI_HOST", "192.168.76.1")
     )
     parser.add_argument("--port", type=int, default=9000)
-    parser.add_argument(
-        "--allow-client", default=os.environ.get("SCAN_BRIDGE_ALLOW_CLIENT", ""),
-        help="comma-separated allowed client IPs for --server",
-    )
+    # Accept legacy launch commands without restoring their single-IP restriction.
+    parser.add_argument("--allow-client", default="", help=argparse.SUPPRESS)
     parser.add_argument(
         "--topics",
         default="",
@@ -728,7 +722,6 @@ def main():
     )
     parser.add_argument("--compress", action="store_true")
     args = parser.parse_args()
-    args.allow_client = {ip.strip() for ip in args.allow_client.split(",") if ip.strip()}
     ENABLE_COMPRESSION = args.compress
     if args.server:
         run_server(args)

@@ -41,5 +41,8 @@ Keep it updated when a milestone, interface, or acceptance criterion changes.
 - Test ROS-independent logic without requiring the robot or a ROS graph.
 - Real-robot tests must start from the repository scripts and use the existing
   USB Wi-Fi or hotspot networking path.
+- The Go2 TCP bridge is a shared multi-client service on port 9000. Keep all
+  clients enabled by default, without workstation IP allowlists. Reconnecting
+  a local viewer must preserve other clients and the shared robot services.
 - Do not silently reset, discard, or overwrite navigation history, maps, or
   source changes.
