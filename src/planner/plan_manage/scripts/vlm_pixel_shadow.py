@@ -52,6 +52,19 @@ from vlm_ground_projection import (
 
 
 LOCAL_WS = Path(__file__).resolve().parents[4]
+FORWARD_GUIDANCE_IMAGE_SIZE = (1280, 720)
+FORWARD_GUIDANCE_VANISHING_POINT = np.asarray(
+    [652.4202327565235, 329.50279241753094], dtype=np.float64
+)
+FORWARD_GUIDANCE_LEFT_LOWER = np.asarray(
+    [502.1722972972973, 718.0], dtype=np.float64
+)
+FORWARD_GUIDANCE_RIGHT_LOWER = np.asarray(
+    [802.6681682157498, 718.0], dtype=np.float64
+)
+FORWARD_GUIDANCE_CENTER_LOWER = np.asarray(
+    [652.4202327565235, 718.0], dtype=np.float64
+)
 CAMERA_ROUTER_SYSTEM_PROMPT = """The image is the dog's front fisheye camera.
 
 If the next walkable floor point is clear, choose the farthest clearly visible
@@ -211,6 +224,74 @@ def bgr_to_image_message(image, header):
     message.step = message.width * 3
     message.data = np.ascontiguousarray(image).tobytes()
     return message
+
+
+def forward_guidance_paths(camera_info, image_size, balance=0.3):
+    """Project the calibrated three-line guide back into raw fisheye pixels."""
+    width, height = (int(value) for value in image_size)
+    camera_matrix = np.asarray(camera_info.k, dtype=np.float64).reshape(3, 3)
+    distortion = np.asarray(camera_info.d, dtype=np.float64).reshape(-1, 1)
+    rectified_matrix = cv2.fisheye.estimateNewCameraMatrixForUndistortRectify(
+        camera_matrix,
+        distortion,
+        (width, height),
+        np.eye(3, dtype=np.float64),
+        balance=balance,
+    )
+
+    base_width, base_height = FORWARD_GUIDANCE_IMAGE_SIZE
+    scale = np.asarray(
+        [width / base_width, height / base_height], dtype=np.float64
+    )
+    vanishing = FORWARD_GUIDANCE_VANISHING_POINT * scale
+    lower_points = (
+        FORWARD_GUIDANCE_LEFT_LOWER * scale,
+        FORWARD_GUIDANCE_RIGHT_LOWER * scale,
+        FORWARD_GUIDANCE_CENTER_LOWER * scale,
+    )
+    sample_fraction = np.linspace(0.0, 1.0, 96)[:, np.newaxis]
+    paths = []
+    for lower in lower_points:
+        rectified = vanishing + sample_fraction * (lower - vanishing)
+        rays = np.column_stack(
+            (
+                (rectified[:, 0] - rectified_matrix[0, 2])
+                / rectified_matrix[0, 0],
+                (rectified[:, 1] - rectified_matrix[1, 2])
+                / rectified_matrix[1, 1],
+                np.ones(len(rectified)),
+            )
+        ).reshape(-1, 1, 3)
+        raw, _ = cv2.fisheye.projectPoints(
+            rays,
+            np.zeros((3, 1), dtype=np.float64),
+            np.zeros((3, 1), dtype=np.float64),
+            camera_matrix,
+            distortion,
+        )
+        paths.append(raw.reshape(-1, 2))
+    return paths
+
+
+def draw_forward_guidance(image, camera_info):
+    """Draw only the two floor boundaries and centerline."""
+    if camera_info is None:
+        return image
+    try:
+        paths = forward_guidance_paths(
+            camera_info, (image.shape[1], image.shape[0])
+        )
+    except (AttributeError, TypeError, ValueError, cv2.error):
+        return image
+    annotated = image.copy()
+    for path, color in zip(
+        paths, ((0, 0, 255), (0, 0, 255), (0, 255, 255))
+    ):
+        points = np.rint(path).astype(np.int32).reshape(-1, 1, 2)
+        cv2.polylines(
+            annotated, [points], False, color, 2, cv2.LINE_AA
+        )
+    return annotated
 
 
 def quaternion_matrix(quaternion):
@@ -630,7 +711,11 @@ class VlmPixelShadow(Node):
                 locked_result, image, message.header, republish=True
             )
         else:
-            self.image_pub.publish(bgr_to_image_message(image, message.header))
+            self.image_pub.publish(
+                bgr_to_image_message(
+                    draw_forward_guidance(image, camera_info), message.header
+                )
+            )
 
     def camera_info_callback(self, message):
         with self.lock:
@@ -3093,7 +3178,9 @@ class VlmPixelShadow(Node):
         if not result.get("ok"):
             return
 
-        annotated = image.copy()
+        with self.lock:
+            camera_info = self.latest_camera_info
+        annotated = draw_forward_guidance(image, camera_info)
         if not result.get("walkable"):
             message = "NO SAFE FORWARD ROUTE"
             box_width = min(image.shape[1] - 24, 430)
@@ -3151,107 +3238,7 @@ class VlmPixelShadow(Node):
                 2,
                 cv2.LINE_AA,
             )
-        elif result.get("camera_pixel"):
-            u, v = result["camera_pixel"]
-            orange = (0, 165, 255)
-            red = (35, 35, 255)
-            halo = annotated.copy()
-            cv2.circle(halo, (u, v), 34, orange, -1, cv2.LINE_AA)
-            cv2.addWeighted(halo, 0.18, annotated, 0.82, 0.0, annotated)
-            cv2.circle(annotated, (u, v), 30, (15, 15, 15), 8, cv2.LINE_AA)
-            cv2.circle(annotated, (u, v), 30, orange, 4, cv2.LINE_AA)
-            cv2.circle(annotated, (u, v), 17, (255, 255, 255), 3, cv2.LINE_AA)
-            cv2.circle(annotated, (u, v), 6, red, -1, cv2.LINE_AA)
-            cv2.line(
-                annotated,
-                (u - 42, v),
-                (u - 20, v),
-                (255, 255, 255),
-                3,
-                cv2.LINE_AA,
-            )
-            cv2.line(
-                annotated,
-                (u + 20, v),
-                (u + 42, v),
-                (255, 255, 255),
-                3,
-                cv2.LINE_AA,
-            )
-            cv2.line(
-                annotated,
-                (u, v - 42),
-                (u, v - 20),
-                (255, 255, 255),
-                3,
-                cv2.LINE_AA,
-            )
-            cv2.line(
-                annotated,
-                (u, v + 20),
-                (u, v + 42),
-                (255, 255, 255),
-                3,
-                cv2.LINE_AA,
-            )
-            distance = float(result.get("target_distance_m", 0.0))
-            confidence = 100.0 * float(result.get("confidence", 0.0))
-            label = (
-                "VLM CAMERA GROUND"
-                if result.get("pixel_source") == "camera_ground"
-                else "VLM SCAN TARGET"
-            )
-            detail = "cam (%d,%d)  DOG %.2f m  %.0f%%" % (
-                u,
-                v,
-                distance,
-                confidence,
-            )
-            label_x = max(12, min(image.shape[1] - 360, u + 46))
-            label_y = max(60, min(image.shape[0] - 76, v - 82))
-            cv2.rectangle(
-                annotated,
-                (label_x, label_y),
-                (label_x + 336, label_y + 62),
-                (18, 18, 18),
-                -1,
-            )
-            cv2.rectangle(
-                annotated,
-                (label_x, label_y),
-                (label_x + 336, label_y + 62),
-                orange,
-                2,
-            )
-            cv2.circle(
-                annotated,
-                (label_x + 20, label_y + 20),
-                6,
-                red,
-                -1,
-                cv2.LINE_AA,
-            )
-            cv2.putText(
-                annotated,
-                label,
-                (label_x + 34, label_y + 26),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.62,
-                (255, 255, 255),
-                2,
-                cv2.LINE_AA,
-            )
-            cv2.putText(
-                annotated,
-                detail,
-                (label_x + 14, label_y + 52),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.56,
-                orange,
-                2,
-                cv2.LINE_AA,
-            )
-        else:
+        elif not result.get("camera_pixel"):
             distance = float(result.get("target_distance_m", 0.0))
             map_pixel = result.get("map_pixel")
             message = "VLM SCAN GOAL  %.2f m" % distance
