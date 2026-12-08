@@ -51,6 +51,7 @@ private:
   void publishMissionCommand(const Json::Value & command);
   void refreshMedia();
   void refreshProFocus(const Json::Value & status);
+  void refreshJevStatus(const Json::Value & status);
   void setVisualJevStatus(const QString & text, bool ready = false);
   void submitVisualJev(const QByteArray & image_jpeg);
   const QUrl visual_jev_decide_url_;
@@ -65,7 +66,16 @@ private:
   bool cautious_mode_known_{false};
   bool cautious_mode_{true};
   QLabel * mission_label_{nullptr};
+  QLabel * subtask_label_{nullptr};
+  QLabel * completion_label_{nullptr};
+  QLabel * decision_label_{nullptr};
+  QLabel * slow_plan_label_{nullptr};
+  QLabel * execution_label_{nullptr};
+  QLabel * macro_label_{nullptr};
+  QLabel * vlm_images_label_{nullptr};
+  QTextEdit * vlm_context_view_{nullptr};
   QLineEdit * instruction_edit_{nullptr};
+  QLabel * visual_jev_title_{nullptr};
   QLineEdit * visual_jev_question_edit_{nullptr};
   QLineEdit * visual_jev_options_edit_{nullptr};
   QLabel * visual_jev_status_label_{nullptr};
@@ -78,6 +88,7 @@ private:
   QPushButton * approve_button_{nullptr};
   QPushButton * reselect_button_{nullptr};
   QPushButton * clear_memory_button_{nullptr};
+  QPushButton * clear_log_button_{nullptr};
   QPushButton * start_mission_button_{nullptr};
   QPushButton * stop_mission_button_{nullptr};
   QPushButton * restart_mission_button_{nullptr};
@@ -92,6 +103,9 @@ private:
   std::string latest_status_;
   std::string latest_mission_status_;
   bool approve_mission_backtrack_{false};
+  bool jev_pipeline_{false};
+  int jev_task_epoch_{-1};
+  QString mission_instruction_;
   std::string mission_candidate_id_;
   std::mutex media_mutex_;
   bool clear_stream_{false};
