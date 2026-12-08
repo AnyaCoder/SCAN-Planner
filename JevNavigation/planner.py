@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -38,6 +40,7 @@ class PlanDecision:
     subtask: str
     completion: str
     evidence: str
+    candidate_assessments: tuple[dict, ...] = ()
 
 
 @dataclass
@@ -85,18 +88,43 @@ class SubtaskMemory:
     def text(self) -> str:
         return "\n".join(self.lines)
 
+    def snapshot(self) -> SubtaskMemory:
+        return SubtaskMemory(
+            task=self.task,
+            subtask=self.subtask,
+            completion=self.completion,
+            lines=list(self.lines),
+            trajectory=list(self.trajectory),
+        )
 
-@dataclass(frozen=True)
+
+@dataclass
 class MacroCandidate:
+    id: str
     direction: str
     distance_m: float
     angle_deg: float
+    target_xy: tuple[float, float] | None = None
+    world_angle_deg: float = 0.0
+    active: bool = True
+    reachable: bool = True
+    visited: bool = False
+    visits: int = 0
+    failures: int = 0
+    evidence: str = ""
+    origin_xy: tuple[float, float] | None = None
+    travelled_m: float = 0.0
 
     @property
     def description(self) -> str:
+        route_state = "visited" if self.visited else "unvisited"
+        reachable = "reachable" if self.reachable else "unreachable"
+        visibility = "visible" if self.active else "not currently visible"
+        evidence = f", evidence: {self.evidence}" if self.evidence else ""
         return (
-            f"{self.direction} passage, {self.distance_m:.2f} m, "
-            f"bearing {self.angle_deg:+.1f} deg"
+            f"{self.id}: {self.direction} passage, {self.distance_m:.2f} m, "
+            f"bearing {self.angle_deg:+.1f} deg, {reachable}, {route_state}, "
+            f"{visibility}, failures={self.failures}{evidence}"
         )
 
 
@@ -128,24 +156,207 @@ def navigation_candidate(
     )
 
 
-def macro_candidates(metadata: dict) -> list[MacroCandidate]:
-    result = []
-    for item in metadata.get("candidate_directions") or []:
-        try:
-            distance = float(item.get("distance_m", 0.0))
-            angle = float(item.get("angle_deg", 0.0))
-        except (TypeError, ValueError):
-            continue
-        if distance <= 0.0:
-            continue
-        result.append(
-            MacroCandidate(
-                _one_line(item.get("direction", "passage")),
-                distance,
-                angle,
-            )
+def _candidate_id(direction: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", direction.lower()).strip("_")
+    return "M_" + (slug or "passage")
+
+
+def _angle_difference_deg(first: float, second: float) -> float:
+    return abs((first - second + 180.0) % 360.0 - 180.0)
+
+
+class MacroCandidateManager:
+    def __init__(self) -> None:
+        self.candidates: dict[str, MacroCandidate] = {}
+        self._stable_signature: frozenset[str] | None = None
+        self._pending_signature: frozenset[str] | None = None
+
+    def reset(self) -> None:
+        self.candidates.clear()
+        self._stable_signature = None
+        self._pending_signature = None
+
+    def snapshot(self, active_only: bool = False) -> list[MacroCandidate]:
+        candidates = [
+            replace(candidate)
+            for candidate in self.candidates.values()
+            if candidate.active or not active_only
+        ]
+        return sorted(
+            candidates,
+            key=lambda candidate: (
+                not candidate.active,
+                candidate.visited,
+                not candidate.reachable,
+                candidate.id,
+            ),
         )
-    return result[:4]
+
+    def status(self) -> list[dict]:
+        return [
+            {
+                "id": candidate.id,
+                "direction": candidate.direction,
+                "distance_m": round(candidate.distance_m, 3),
+                "angle_deg": round(candidate.angle_deg, 1),
+                "target_xy": (
+                    None
+                    if candidate.target_xy is None
+                    else [round(value, 3) for value in candidate.target_xy]
+                ),
+                "active": candidate.active,
+                "reachable": candidate.reachable,
+                "visited": candidate.visited,
+                "visits": candidate.visits,
+                "failures": candidate.failures,
+                "evidence": candidate.evidence,
+            }
+            for candidate in self.snapshot()
+        ]
+
+    def update(
+        self,
+        metadata: dict,
+        robot_xy: tuple[float, float],
+        yaw_rad: float,
+    ) -> tuple[list[MacroCandidate], bool, list[MacroCandidate]]:
+        raw_by_direction: dict[str, tuple[str, float, float]] = {}
+        for item in metadata.get("candidate_directions") or []:
+            try:
+                distance = float(item.get("distance_m", 0.0))
+                angle = float(item.get("angle_deg", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if distance < 0.5:
+                continue
+            direction = _one_line(item.get("direction", "passage"))
+            previous = raw_by_direction.get(direction)
+            if previous is None or distance > previous[1]:
+                raw_by_direction[direction] = (direction, distance, angle)
+
+        if not raw_by_direction:
+            for direction, key, angle in (
+                ("front", "forward_travel_m", 0.0),
+                ("left", "left_travel_m", 90.0),
+                ("right", "right_travel_m", 270.0),
+            ):
+                try:
+                    distance = float(metadata.get(key, 0.0))
+                except (TypeError, ValueError):
+                    distance = 0.0
+                if distance >= 0.5:
+                    raw_by_direction[direction] = (direction, distance, angle)
+
+        active_ids: set[str] = set()
+        newly_visited = []
+        for direction, distance, angle_deg in raw_by_direction.values():
+            candidate_id = _candidate_id(direction)
+            candidate = self.candidates.get(candidate_id)
+            if candidate is None:
+                candidate = MacroCandidate(
+                    id=candidate_id,
+                    direction=direction,
+                    distance_m=distance,
+                    angle_deg=angle_deg,
+                    origin_xy=robot_xy,
+                )
+                self.candidates[candidate_id] = candidate
+            candidate.distance_m = distance
+            candidate.angle_deg = angle_deg
+            candidate.active = True
+            world_angle = math.radians(angle_deg) + yaw_rad
+            candidate.world_angle_deg = math.degrees(world_angle) % 360.0
+            candidate.target_xy = (
+                robot_xy[0] + distance * math.cos(world_angle),
+                robot_xy[1] + distance * math.sin(world_angle),
+            )
+            active_ids.add(candidate_id)
+
+            if candidate.origin_xy is not None:
+                dx = robot_xy[0] - candidate.origin_xy[0]
+                dy = robot_xy[1] - candidate.origin_xy[1]
+                travelled = dx * math.cos(world_angle) + dy * math.sin(world_angle)
+                candidate.travelled_m = max(candidate.travelled_m, travelled)
+                visit_distance = min(2.0, max(0.7, 0.75 * distance))
+                if not candidate.visited and travelled >= visit_distance:
+                    candidate.visited = True
+                    newly_visited.append(candidate)
+
+        for candidate in self.candidates.values():
+            if candidate.id not in active_ids:
+                candidate.active = False
+
+        signature = frozenset(
+            candidate.id
+            for candidate in self.candidates.values()
+            if candidate.active
+        )
+        changed = False
+        if self._stable_signature is None:
+            self._stable_signature = signature
+        elif signature != self._stable_signature:
+            if signature == self._pending_signature:
+                changed = True
+                self._stable_signature = signature
+                self._pending_signature = None
+            else:
+                self._pending_signature = signature
+        else:
+            self._pending_signature = None
+        return list(self.candidates.values()), changed, newly_visited
+
+    def mark_action(
+        self,
+        success: bool,
+        heading_rad: float,
+        reason: str,
+    ) -> MacroCandidate | None:
+        heading_deg = math.degrees(heading_rad) % 360.0
+        candidates = [
+            candidate
+            for candidate in self.candidates.values()
+            if candidate.active
+        ]
+        if not candidates:
+            return None
+        candidate = min(
+            candidates,
+            key=lambda item: _angle_difference_deg(
+                item.world_angle_deg,
+                heading_deg,
+            ),
+        )
+        if _angle_difference_deg(
+            candidate.world_angle_deg,
+            heading_deg,
+        ) > 45.0:
+            return None
+        note = _one_line(reason)
+        if success:
+            candidate.visits += 1
+            candidate.failures = 0
+            candidate.reachable = True
+        else:
+            candidate.failures += 1
+            candidate.reachable = candidate.failures < 2
+        candidate.evidence = (
+            f"{candidate.evidence} | {note}" if candidate.evidence else note
+        )[-300:]
+        return candidate
+
+    def apply_assessments(self, assessments: tuple[dict, ...]) -> None:
+        for assessment in assessments:
+            candidate_id = str(assessment.get("id", ""))
+            candidate = self.candidates.get(candidate_id)
+            if candidate is None:
+                continue
+            evidence = _one_line(assessment.get("evidence", ""))
+            if evidence:
+                candidate.evidence = evidence[-300:]
+            if isinstance(assessment.get("visited"), bool):
+                candidate.visited = assessment["visited"]
+            if isinstance(assessment.get("reachable"), bool):
+                candidate.reachable = assessment["reachable"]
 
 
 def build_jev_decision(
@@ -205,8 +416,30 @@ def build_plan_payload(
     macro: list[MacroCandidate],
     front_jpeg: bytes,
     topdown_jpeg: bytes | None,
+    navigation_state: dict | None = None,
 ) -> tuple[str, list[bytes], str]:
     macro_text = "; ".join(item.description for item in macro) or "none"
+    navigation_state = navigation_state or {}
+    pose = navigation_state.get("robot_pose") or {}
+    pose_text = (
+        f"x={float(pose.get('x', 0.0)):.2f} m, "
+        f"y={float(pose.get('y', 0.0)):.2f} m, "
+        f"yaw={float(pose.get('yaw_deg', 0.0)):.1f} deg"
+        if pose else "unavailable"
+    )
+    recent_route = navigation_state.get("recent_route") or []
+    route_text = " | ".join(
+        (
+            f"({float(item.get('x', 0.0)):.2f},"
+            f"{float(item.get('y', 0.0)):.2f})"
+        )
+        for item in recent_route[-8:]
+    ) or "none"
+    action = navigation_state.get("current_action") or {}
+    action_text = (
+        f"{action.get('id', '')} at {float(action.get('distance_m', 0.0)):.2f} m"
+        if action else "none"
+    )
     prompt = f"""Update the long-horizon navigation plan from the current robot stop.
 
 Original task:
@@ -227,12 +460,26 @@ Earlier completed subtask summaries:
 Program-generated reachable macro choices:
 {macro_text}
 
+Current robot pose:
+{pose_text}
+
+Recent actual route:
+{route_text}
+
+Current executed action:
+{action_text}
+
+Attached images:
+Image 1: current front camera, including floor guidance and executable HIT/MID candidates.
+{"Image 2: current top-down navigation map." if topdown_jpeg else "No top-down image is attached."}
+
 Use the front camera and top-down map as current evidence. Return only JSON:
-{{"status":"continue|advance|complete","subtask":"...","completion":"...","evidence":"..."}}
+{{"status":"continue|advance|complete","subtask":"...","completion":"...","evidence":"...","candidate_assessment":[{{"id":"M_front","evidence":"...","visited":false,"reachable":true}}]}}
 
 - continue: the current subtask remains appropriate.
 - advance: the current subtask is complete; provide the next executable subtask.
 - complete: the whole original task is complete.
+- candidate_assessment: cite the program candidate id and current visual evidence. Keep geometric state unless the image proves otherwise.
 """
     images = [front_jpeg]
     if topdown_jpeg:
@@ -253,10 +500,22 @@ def request_plan_update(
     front_jpeg: bytes,
     topdown_jpeg: bytes | None,
     timeout_s: float = 60.0,
+    navigation_state: dict | None = None,
+    on_context: Callable[[str, str, list[tuple[str, bytes]]], None] | None = None,
 ) -> PlanDecision:
     prompt, images, system_prompt = build_plan_payload(
-        memory.task, memory, macro, front_jpeg, topdown_jpeg
+        memory.task,
+        memory,
+        macro,
+        front_jpeg,
+        topdown_jpeg,
+        navigation_state,
     )
+    if on_context is not None:
+        labelled_images = [("图1 前置相机", front_jpeg)]
+        if topdown_jpeg:
+            labelled_images.append(("图2 俯视图", topdown_jpeg))
+        on_context(system_prompt, prompt, labelled_images)
     content = [{"type": "text", "text": prompt}]
     for image in images:
         content.append(
@@ -310,7 +569,25 @@ def parse_plan_decision(text: str) -> PlanDecision:
     evidence = _one_line(data.get("evidence", ""))
     if status == "advance" and (not subtask or not completion):
         raise RuntimeError("VLM advance response has no next subtask or completion")
-    return PlanDecision(status, subtask, completion, evidence)
+    assessments = []
+    for item in data.get("candidate_assessment") or []:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        assessment = {
+            "id": str(item["id"]),
+            "evidence": _one_line(item.get("evidence", "")),
+        }
+        for key in ("visited", "reachable"):
+            if isinstance(item.get(key), bool):
+                assessment[key] = item[key]
+        assessments.append(assessment)
+    return PlanDecision(
+        status,
+        subtask,
+        completion,
+        evidence,
+        tuple(assessments),
+    )
 
 
 def post_json(

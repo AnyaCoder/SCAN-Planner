@@ -39,9 +39,9 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 from planner import (  # noqa: E402
+    MacroCandidateManager,
     SubtaskMemory,
     build_jev_decision,
-    macro_candidates,
     navigation_candidate,
     request_plan_update,
 )
@@ -63,16 +63,35 @@ class JevNavigation(Node):
         self.args = args
         self.lock = threading.Lock()
         self.latest_image = None
+        self.latest_overlay = None
         self.latest_header = None
         self.latest_camera_info = None
         self.latest_odom = None
         self.cloud_history = deque(maxlen=args.cloud_history_frames)
         self.latest_obstacle_cloud = None
         self.memory = SubtaskMemory()
+        self.macro_manager = MacroCandidateManager()
+        self.route_history = []
+        self.last_route_pose = None
+        self.task_started_at = 0.0
+        self.next_macro_refresh_at = 0.0
+        self.pending_slow_reason = ""
+        self.slow_plan_request_reason = ""
         self.active = False
         self.task_epoch = 0
         self.phase = "IDLE"
         self.phase_reason = "等待任务"
+        self.last_decision = {}
+        self.slow_plan_state = "idle"
+        self.slow_plan_detail = "等待 Jev 请求"
+        self.vlm_context = {
+            "system_prompt": "",
+            "prompt": "",
+            "images": [],
+            "request_reason": "",
+        }
+        self.scan_event = "idle"
+        self.scan_detail = "无目标"
         self.stop_count = 0
         self.fast_worker = None
         self.plan_worker = None
@@ -144,6 +163,7 @@ class JevNavigation(Node):
 
         self.create_timer(0.25, self.tick)
         self.create_timer(0.5, self.publish_topdown)
+        self.create_timer(0.5, self.publish_mission_status)
         self.publish_mission_status()
         self.get_logger().info(
             "Jev navigation ready; Jev=%s VLM=%s"
@@ -162,13 +182,27 @@ class JevNavigation(Node):
             camera_info = self.latest_camera_info
             candidates = list(self.candidate_preview)
         if candidates:
-            candidates = self.reproject_candidates(
-                candidates, message.header, camera_info
-            )
+            try:
+                candidates = self.reproject_candidates(
+                    candidates, message.header, camera_info
+                )
+            except Exception as exc:
+                now = time.monotonic()
+                if now - self.last_candidate_warning_at >= 2.0:
+                    self.last_candidate_warning_at = now
+                    self.get_logger().warning(
+                        "camera reprojection failed: %s" % exc
+                    )
+                candidates = [
+                    replace(candidate, pixel=None)
+                    for candidate in candidates
+                ]
             self.publish_candidate_markers(candidates, message.header)
             annotated = self.draw_candidates(image, camera_info, candidates)
         else:
             annotated = draw_forward_guidance(image, camera_info)
+        with self.lock:
+            self.latest_overlay = annotated.copy()
         self.image_pub.publish(bgr_to_image_message(annotated, message.header))
 
     def on_camera_info(self, message):
@@ -232,16 +266,34 @@ class JevNavigation(Node):
             with self.lock:
                 self.task_epoch += 1
                 self.memory.begin(instruction)
+                self.macro_manager.reset()
+                self.route_history = []
+                self.last_route_pose = None
+                self.task_started_at = time.monotonic()
+                self.next_macro_refresh_at = 0.0
+                self.pending_slow_reason = ""
+                self.slow_plan_request_reason = "任务启动"
                 self.active = True
                 self.phase = "OBSERVE"
                 self.phase_reason = "Jev 正在生成可执行动作"
+                self.last_decision = {}
+                self.slow_plan_state = "idle"
+                self.slow_plan_detail = "等待 Jev 请求"
+                self.vlm_context = {
+                    "system_prompt": "",
+                    "prompt": "",
+                    "images": [],
+                    "request_reason": "",
+                }
+                self.scan_event = "idle"
+                self.scan_detail = "无目标"
                 self.stop_count = 0
                 self.action_in_progress = False
                 self.action_goal_id = ""
                 self.action_candidate = None
                 self.candidate_preview = []
                 self.next_cycle_at = time.monotonic()
-            self.start_plan_worker()
+            self.request_slow_plan("任务启动")
             self.publish_mission_status()
         elif action == "stop":
             self.stop_mission(str(command.get("reason") or "操作员停止任务"))
@@ -258,15 +310,20 @@ class JevNavigation(Node):
         if not goal_id or str(data.get("goal_id")) != goal_id:
             return
         event = str(data.get("event", ""))
+        detail = str(data.get("detail", event))
+        with self.lock:
+            if goal_id == self.action_goal_id:
+                self.scan_event = event
+                self.scan_detail = detail
         if event not in {
             "goal_reached",
             "plan_failed",
             "plan_rejected",
             "goal_cancelled",
         }:
+            self.publish_mission_status()
             return
         success = event == "goal_reached"
-        detail = str(data.get("detail", event))
         if candidate is not None:
             self.finish_action(
                 epoch,
@@ -282,6 +339,9 @@ class JevNavigation(Node):
             self.candidate_preview = []
             self.phase = "IDLE"
             self.phase_reason = reason
+            self.pending_slow_reason = ""
+            self.scan_event = "goal_cancelled" if goal_id else "idle"
+            self.scan_detail = reason if goal_id else "无目标"
         if goal_id:
             self.navigation_command_pub.publish(
                 String(data=f"cancel {goal_id}")
@@ -302,12 +362,41 @@ class JevNavigation(Node):
 
     def publish_mission_status(self):
         with self.lock:
+            robot_pose = None
+            if self.latest_odom is not None:
+                robot_pose = {
+                    "x": round(float(self.latest_odom[0][0]), 3),
+                    "y": round(float(self.latest_odom[0][1]), 3),
+                    "z": round(float(self.latest_odom[0][2]), 3),
+                    "yaw_deg": round(math.degrees(float(self.latest_odom[2])), 1),
+                }
             payload = {
+                "pipeline": "jev",
+                "task_epoch": self.task_epoch,
                 "phase": self.phase,
                 "reason": self.phase_reason,
                 "instruction": self.memory.task,
+                "subtask": self.memory.subtask,
+                "completion": self.memory.completion,
                 "stop_count": self.stop_count,
                 "approval_required": False,
+                "decision": self.last_decision,
+                "slow_plan": {
+                    "state": self.slow_plan_state,
+                    "detail": self.slow_plan_detail,
+                    "request_reason": self.slow_plan_request_reason,
+                },
+                "vlm_context": self.vlm_context,
+                "robot_pose": robot_pose,
+                "route": {
+                    "count": len(self.route_history),
+                    "recent": self.route_history[-6:],
+                },
+                "macro_candidates": self.macro_manager.status(),
+                "scan": {
+                    "event": self.scan_event,
+                    "detail": self.scan_detail,
+                },
                 "candidate": {
                     "candidate_id": (
                         self.action_candidate.id if self.action_candidate else ""
@@ -323,6 +412,12 @@ class JevNavigation(Node):
 
     def tick(self):
         now = time.monotonic()
+        with self.lock:
+            refresh_task = self.active and now >= self.next_macro_refresh_at
+            if refresh_task:
+                self.next_macro_refresh_at = now + 0.5
+        if refresh_task:
+            self.refresh_task_state(now)
         with self.lock:
             active = self.active
             action = self.action_in_progress
@@ -347,6 +442,7 @@ class JevNavigation(Node):
                 self.next_candidate_refresh_at = now + 0.5
                 self.candidate_worker = threading.Thread(
                     target=self.refresh_candidates,
+                    args=(epoch,),
                     name="jev-candidate-refresh",
                     daemon=True,
                 )
@@ -370,10 +466,58 @@ class JevNavigation(Node):
             )
             self.fast_worker.start()
 
-    def refresh_candidates(self):
+    def refresh_task_state(self, now):
+        metadata = self.read_metadata()
+        slow_reason = ""
+        with self.lock:
+            if not self.active or self.latest_odom is None:
+                return
+            epoch = self.task_epoch
+            origin, _, yaw = self.latest_odom
+            robot_xy = (float(origin[0]), float(origin[1]))
+            if (
+                self.last_route_pose is None
+                or math.hypot(
+                    robot_xy[0] - self.last_route_pose[0],
+                    robot_xy[1] - self.last_route_pose[1],
+                )
+                >= 0.3
+            ):
+                self.route_history.append(
+                    {
+                        "x": round(robot_xy[0], 2),
+                        "y": round(robot_xy[1], 2),
+                        "yaw_deg": round(math.degrees(float(yaw)), 1),
+                        "elapsed_s": round(now - self.task_started_at, 1),
+                    }
+                )
+                self.last_route_pose = robot_xy
+                if len(self.route_history) > 500:
+                    self.route_history = self.route_history[-500:]
+            _, changed, newly_visited = self.macro_manager.update(
+                metadata,
+                robot_xy,
+                float(yaw),
+            )
+            if changed:
+                slow_reason = "宏观候选集合发生明显变化"
+            if newly_visited:
+                visited = "、".join(
+                    candidate.id for candidate in newly_visited
+                )
+                slow_reason = (
+                    f"{slow_reason}；" if slow_reason else ""
+                ) + f"已通过候选 {visited}"
+        if slow_reason:
+            self.request_slow_plan(slow_reason, epoch)
+
+    def refresh_candidates(self, epoch):
         try:
             _, header, camera_info = self.sensor_snapshot()
-            candidates = self.build_candidate_set(header, camera_info)
+            candidates = self.build_candidate_set(header, camera_info, epoch)
+            with self.lock:
+                if epoch != self.task_epoch:
+                    return
             self.publish_candidate_markers(candidates, header)
         except Exception as exc:
             now = time.monotonic()
@@ -389,17 +533,18 @@ class JevNavigation(Node):
             with self.lock:
                 self.candidate_worker = None
 
-    def build_candidate_set(self, header, camera_info):
+    def build_candidate_set(self, header, camera_info, epoch=None):
         with self.candidate_build_lock:
             candidates = self.build_candidates(header, camera_info)
         with self.lock:
-            self.candidate_preview = list(candidates)
+            if epoch is None or epoch == self.task_epoch:
+                self.candidate_preview = list(candidates)
         return candidates
 
     def fast_cycle(self, epoch):
         try:
             image, header, camera_info = self.sensor_snapshot()
-            candidates = self.build_candidate_set(header, camera_info)
+            candidates = self.build_candidate_set(header, camera_info, epoch)
             self.publish_candidate_markers(candidates, header)
             choices = candidates
             annotated = self.draw_candidates(image, camera_info, candidates)
@@ -416,7 +561,7 @@ class JevNavigation(Node):
                 self.args.jev_timeout,
             )
             if decision.request_vlm:
-                self.start_plan_worker()
+                self.request_slow_plan("Jev 请求慢思考", epoch)
             with self.lock:
                 if not self.active or epoch != self.task_epoch:
                     return
@@ -428,6 +573,14 @@ class JevNavigation(Node):
                 self.phase_reason = (
                     f"Jev 选择 {chosen.option}；{decision.reason}"
                 )
+                self.last_decision = {
+                    "action": chosen.id,
+                    "kind": chosen.kind,
+                    "distance_m": chosen.distance_m,
+                    "target_xyz": chosen.target_xyz,
+                    "request_vlm": decision.request_vlm,
+                    "reason": decision.reason,
+                }
             self.publish_stream_event(
                 {
                     "type": "jev_decision",
@@ -453,17 +606,28 @@ class JevNavigation(Node):
                     "macro_candidates": [
                         item.description for item in macro
                     ],
-                }
+                },
+                epoch,
             )
             self.execute_candidate(chosen, epoch)
         except Exception as exc:
+            current = False
             with self.lock:
                 if self.active and epoch == self.task_epoch:
+                    current = True
                     self.phase = "OBSERVE"
                     self.phase_reason = f"快决策重试：{exc}"
                     self.next_cycle_at = time.monotonic() + 1.0
             self.get_logger().warning("Jev fast cycle failed: %s" % exc)
-            self.publish_stream_event({"type": "error", "text": str(exc)})
+            if current:
+                self.publish_stream_event(
+                    {
+                        "type": "error",
+                        "source": "fast_decision",
+                        "text": str(exc),
+                    },
+                    epoch,
+                )
         finally:
             self.publish_mission_status()
 
@@ -484,8 +648,17 @@ class JevNavigation(Node):
 
     def decision_state(self, candidates):
         metadata = self.read_metadata()
-        macro = macro_candidates(metadata)
         with self.lock:
+            if self.latest_odom is None:
+                macro = self.macro_manager.snapshot(active_only=True)
+            else:
+                origin, _, yaw = self.latest_odom
+                self.macro_manager.update(
+                    metadata,
+                    (float(origin[0]), float(origin[1])),
+                    float(yaw),
+                )
+                macro = self.macro_manager.snapshot(active_only=True)
             state = (
                 f"Original task: {self.memory.task}\n"
                 f"Current subtask: {self.memory.subtask}\n"
@@ -899,6 +1072,8 @@ class JevNavigation(Node):
             self.action_in_progress = True
             self.phase = "MOVING"
             self.phase_reason = candidate.option
+            self.scan_event = "goal_sent"
+            self.scan_detail = f"{candidate.id} · {candidate.distance_m:.2f} m"
         if self.args.dry_run:
             self.finish_action(epoch, True, f"模拟执行 {candidate.option}")
             return
@@ -927,9 +1102,20 @@ class JevNavigation(Node):
         )
 
     def finish_action(self, epoch, success, memory_line):
+        slow_reason = ""
         with self.lock:
             if epoch != self.task_epoch:
                 return
+            yaw = float(self.latest_odom[2]) if self.latest_odom else 0.0
+            macro = self.macro_manager.mark_action(
+                success,
+                yaw,
+                memory_line,
+            )
+            if self.active and not success and macro is not None:
+                slow_reason = (
+                    f"SCAN 动作失败，候选 {macro.id} 状态变化"
+                )
             self.memory.append_action(memory_line)
             memory_text = self.memory.text
             self.action_in_progress = False
@@ -937,6 +1123,8 @@ class JevNavigation(Node):
             self.action_candidate = None
             self.phase = "OBSERVE" if self.active else "IDLE"
             self.phase_reason = memory_line
+            self.scan_event = "goal_reached" if success else "plan_failed"
+            self.scan_detail = memory_line
             self.next_cycle_at = time.monotonic() + 0.7
             if success:
                 self.stop_count += 1
@@ -946,7 +1134,8 @@ class JevNavigation(Node):
                 "ok": bool(success),
                 "reason": memory_line,
                 "memory": memory_text,
-            }
+            },
+            epoch,
         )
         self.marker_pub.publish(
             MarkerArray(markers=self.delete_goal_markers())
@@ -959,6 +1148,8 @@ class JevNavigation(Node):
             }
         )
         self.publish_mission_status()
+        if slow_reason:
+            self.request_slow_plan(slow_reason, epoch)
 
     def publish_goal_marker(self, candidate, goal_id):
         marker = Marker()
@@ -1098,37 +1289,39 @@ class JevNavigation(Node):
             markers.append(marker)
         return markers
 
-    def start_plan_worker(self):
+    def request_slow_plan(self, reason, epoch=None):
         with self.lock:
-            if (
-                not self.active
-                or (
-                    self.plan_worker is not None
-                    and self.plan_worker.is_alive()
-                )
-            ):
+            if not self.active:
                 return
-            epoch = self.task_epoch
-            self.plan_worker_epoch = epoch
+            if epoch is not None and epoch != self.task_epoch:
+                return
+            if (
+                self.plan_worker is not None
+                and self.plan_worker.is_alive()
+            ):
+                self.pending_slow_reason = reason
+                return
+            request_epoch = self.task_epoch
+            self.plan_worker_epoch = request_epoch
+            self.slow_plan_request_reason = reason
             self.plan_worker = threading.Thread(
                 target=self.plan_cycle,
-                args=(epoch,),
+                args=(request_epoch, reason),
                 name="jev-slow-plan",
                 daemon=True,
             )
             self.plan_worker.start()
 
-    def plan_cycle(self, epoch):
-        restart_plan = False
+    def plan_cycle(self, epoch, request_reason):
         try:
             deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 with self.lock:
-                    image = (
-                        self.latest_image.copy()
-                        if self.latest_image is not None
-                        else None
-                    )
+                    image = None
+                    if self.latest_overlay is not None:
+                        image = self.latest_overlay.copy()
+                    elif self.latest_image is not None:
+                        image = self.latest_image.copy()
                 if image is not None:
                     break
                 time.sleep(0.1)
@@ -1137,7 +1330,10 @@ class JevNavigation(Node):
             front_jpeg = cv2.imencode(
                 ".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 84]
             )[1].tobytes()
-            topdown = cv2.imread(str(self.args.topdown_image_path), cv2.IMREAD_COLOR)
+            topdown = cv2.imread(
+                str(self.args.topdown_image_path),
+                cv2.IMREAD_COLOR,
+            )
             topdown_jpeg = (
                 cv2.imencode(
                     ".jpg", topdown, [cv2.IMWRITE_JPEG_QUALITY, 84]
@@ -1145,9 +1341,46 @@ class JevNavigation(Node):
                 if topdown is not None
                 else None
             )
-            macro = macro_candidates(self.read_metadata())
+            metadata = self.read_metadata()
             with self.lock:
-                memory = self.memory
+                if not self.active or epoch != self.task_epoch:
+                    return
+                origin, _, yaw = self.latest_odom
+                self.macro_manager.update(
+                    metadata,
+                    (float(origin[0]), float(origin[1])),
+                    float(yaw),
+                )
+                macro = self.macro_manager.snapshot()[:6]
+                memory = self.memory.snapshot()
+                action = self.action_candidate or self.last_decision
+                navigation_state = {
+                    "robot_pose": {
+                        "x": float(origin[0]),
+                        "y": float(origin[1]),
+                        "z": float(origin[2]),
+                        "yaw_deg": math.degrees(float(yaw)),
+                    },
+                    "recent_route": list(self.route_history[-8:]),
+                    "current_action": (
+                        {
+                            "id": action.id,
+                            "distance_m": action.distance_m,
+                            "target_xyz": action.target_xyz,
+                        }
+                        if hasattr(action, "id")
+                        else action
+                    ),
+                    "request_reason": request_reason,
+                    "elapsed_s": round(
+                        time.monotonic() - self.task_started_at, 1
+                    ),
+                }
+                self.slow_plan_state = "running"
+                self.slow_plan_detail = (
+                    f"{request_reason}：VLM 正在判断当前子任务和视觉证据"
+                )
+            self.publish_mission_status()
             decision = request_plan_update(
                 self.args.api_url,
                 os.environ.get("VLM_API_KEY", ""),
@@ -1157,15 +1390,38 @@ class JevNavigation(Node):
                 front_jpeg,
                 topdown_jpeg,
                 self.args.api_timeout,
+                navigation_state=navigation_state,
+                on_context=lambda system_prompt, prompt, images:
+                    self.capture_vlm_context(
+                        epoch,
+                        request_reason,
+                        system_prompt,
+                        prompt,
+                        images,
+                    ),
             )
             with self.lock:
                 if not self.active or epoch != self.task_epoch:
                     return
                 self.memory.apply_plan(decision)
+                self.macro_manager.apply_assessments(
+                    decision.candidate_assessments
+                )
+                self.slow_plan_state = decision.status
+                self.slow_plan_detail = (
+                    decision.evidence
+                    or {
+                        "continue": "继续当前子任务",
+                        "advance": "进入下一子任务",
+                        "complete": "原任务完成",
+                    }.get(decision.status, decision.status)
+                )
                 if decision.status == "complete":
                     self.active = False
                     self.phase = "TARGET_FOUND"
-                    self.phase_reason = decision.evidence or "VLM 确认任务完成"
+                    self.phase_reason = (
+                        decision.evidence or "VLM 确认任务完成"
+                    )
                 else:
                     self.phase_reason = (
                         f"VLM 更新：{self.memory.subtask}"
@@ -1179,27 +1435,45 @@ class JevNavigation(Node):
                     "subtask": self.memory.subtask,
                     "completion": self.memory.completion,
                     "evidence": decision.evidence,
-                }
+                    "request_reason": request_reason,
+                    "candidate_assessment": list(
+                        decision.candidate_assessments
+                    ),
+                },
+                epoch,
             )
         except Exception as exc:
+            current = False
             with self.lock:
                 if self.active and epoch == self.task_epoch:
+                    current = True
                     self.phase_reason = f"VLM 慢思考重试：{exc}"
+                    self.slow_plan_state = "error"
+                    self.slow_plan_detail = str(exc)
             self.get_logger().warning("VLM plan update failed: %s" % exc)
-            self.publish_stream_event({"type": "error", "text": str(exc)})
+            if current:
+                self.publish_stream_event(
+                    {
+                        "type": "error",
+                        "source": "slow_plan",
+                        "text": str(exc),
+                    },
+                    epoch,
+                )
         finally:
+            next_reason = ""
+            next_epoch = epoch
             with self.lock:
                 if self.plan_worker_epoch == epoch:
                     self.plan_worker = None
                     self.plan_worker_epoch = 0
-                restart_plan = (
-                    self.active
-                    and self.plan_worker is None
-                    and epoch != self.task_epoch
-                )
+                if self.active and self.pending_slow_reason:
+                    next_reason = self.pending_slow_reason
+                    self.pending_slow_reason = ""
+                    next_epoch = self.task_epoch
             self.publish_mission_status()
-        if restart_plan:
-            self.start_plan_worker()
+        if next_reason:
+            self.request_slow_plan(next_reason, next_epoch)
 
     def read_metadata(self):
         try:
@@ -1211,10 +1485,35 @@ class JevNavigation(Node):
         except (OSError, json.JSONDecodeError):
             return {}
 
-    def publish_stream_event(self, event):
+    def publish_stream_event(self, event, epoch):
+        with self.lock:
+            if epoch != self.task_epoch:
+                return
+            payload = dict(event)
+            payload["task_epoch"] = self.task_epoch
         self.stream_pub.publish(
-            String(data=json.dumps(event, ensure_ascii=False))
+            String(data=json.dumps(payload, ensure_ascii=False))
         )
+
+    def capture_vlm_context(
+        self,
+        epoch,
+        request_reason,
+        system_prompt,
+        prompt,
+        images,
+    ):
+        with self.lock:
+            if not self.active or epoch != self.task_epoch:
+                return
+            self.vlm_context = {
+                "system_prompt": system_prompt,
+                "prompt": prompt,
+                "images": [label for label, _ in images],
+                "captured_at": time.strftime("%H:%M:%S"),
+                "request_reason": request_reason,
+            }
+        self.publish_mission_status()
 
     def publish_topdown(self):
         path = Path(self.args.topdown_image_path)
