@@ -614,20 +614,39 @@ class JevNavigation(Node):
             raise RuntimeError("robot pose or obstacle cloud is unavailable")
 
         origin = np.asarray(odom[0], dtype=np.float64)
-        direction = np.asarray(odom[1][:, 0], dtype=np.float64)
-        direction /= max(1e-9, float(np.linalg.norm(direction)))
+        direction_xy = np.asarray(odom[1][:2, 0], dtype=np.float64)
+        direction_xy /= max(1e-9, float(np.linalg.norm(direction_xy)))
+        direction = np.asarray(
+            [direction_xy[0], direction_xy[1], 0.0], dtype=np.float64
+        )
         obstacle_points = self.obstacle_points_world(obstacle_snapshot)
-        intersection, found = self.forward_ray_intersection(
-            origin, direction, obstacle_points
+        camera_frame = header.frame_id or camera_info.header.frame_id
+        camera_transform = self.lookup_transform(
+            self.args.frame_id, camera_frame, header.stamp
+        )
+        ray_origin = np.asarray(
+            [
+                origin[0],
+                origin[1],
+                camera_transform.transform.translation.z,
+            ],
+            dtype=np.float64,
+        )
+        clearance, found = self.ray_cylinder_clearance(
+            ray_origin,
+            direction,
+            obstacle_points,
+            self.args.map_resolution,
         )
         if not found:
-            intersection = origin + self.args.max_forward_distance * direction
+            clearance = self.args.max_forward_distance
+        hit_point = origin + clearance * direction
 
-        midpoint = 0.5 * (origin + intersection)
         snapshot = self.cloud_snapshot()
         normal, offset, _ = ground_plane(snapshot, self.args.ground_z)
+        midpoint = 0.5 * (origin + hit_point)
         hit_ground = self.ground_at_xy(
-            normal, offset, intersection[0], intersection[1]
+            normal, offset, hit_point[0], hit_point[1]
         )
         midpoint_ground = self.ground_at_xy(
             normal, offset, midpoint[0], midpoint[1]
@@ -636,7 +655,7 @@ class JevNavigation(Node):
             (
                 "HIT",
                 (
-                    "move to the ground below the forward obstacle intersection"
+                    "advance to the double-cylinder clearance before the obstacle"
                     if found
                     else "move to the forward range boundary"
                 ),
@@ -778,32 +797,34 @@ class JevNavigation(Node):
             points = points @ rotation.T + translation
         return points
 
-    def forward_ray_intersection(self, origin, direction, points):
-        delta = points - origin
-        along = delta @ direction
-        offset = np.linalg.norm(
-            delta - along[:, np.newaxis] * direction, axis=1
+    def ray_cylinder_clearance(self, origin, direction, points, voxel_size):
+        half_voxel = 0.5 * float(voxel_size)
+        in_ray_layer = np.abs(points[:, 2] - origin[2]) <= half_voxel
+        if not np.any(in_ray_layer):
+            return self.args.max_forward_distance, False
+
+        delta_xy = points[in_ray_layer, :2] - origin[:2]
+        direction_xy = direction[:2]
+        along = delta_xy @ direction_xy
+        lateral = np.abs(
+            delta_xy[:, 0] * direction_xy[1]
+            - delta_xy[:, 1] * direction_xy[0]
         )
-        valid = (
-            (along >= 0.2)
-            & (along <= self.args.max_forward_distance)
-            & (offset <= self.args.ray_hit_radius)
+        radius = float(self.args.robot_cylinder_radius)
+        front_extent = float(self.args.robot_cylinder_offset)
+        contact = (
+            along
+            - np.sqrt(np.maximum(0.0, radius * radius - lateral * lateral))
+            - front_extent
         )
-        if not np.any(valid):
-            return None, False
-        first_distance = float(np.min(along[valid]))
-        cluster = valid & (
-            along <= first_distance + max(0.2, 2.0 * self.args.ray_hit_radius)
+        relevant = (
+            (along >= 0.0)
+            & (lateral <= radius)
+            & (contact <= self.args.max_forward_distance)
         )
-        indices = np.flatnonzero(cluster)
-        nearest = indices[
-            np.argsort(offset[indices], kind="stable")[
-                : min(8, len(indices))
-            ]
-        ]
-        intersection = origin + first_distance * direction
-        intersection[2] = float(np.median(points[nearest, 2]))
-        return intersection, True
+        if not np.any(relevant):
+            return self.args.max_forward_distance, False
+        return max(0.0, float(np.min(contact[relevant]))), True
 
     @staticmethod
     def ground_at_xy(normal, offset, x, y):
@@ -1222,9 +1243,7 @@ def build_parser():
     parser.add_argument("--image-topic", default="/go2/front_camera/image_raw")
     parser.add_argument("--camera-info-topic", default="/go2/front_camera/camera_info")
     parser.add_argument("--cloud-topic", default="/LIO/clouds_lidar")
-    parser.add_argument(
-        "--obstacle-cloud-topic", default="/grid_map/occupancy_inflate"
-    )
+    parser.add_argument("--obstacle-cloud-topic", default="/grid_map/occupancy")
     parser.add_argument("--odom-topic", default="/LIO/odom_vehicle")
     parser.add_argument("--mission-control-topic", default="/mission/control")
     parser.add_argument("--mission-status-topic", default="/mission/status")
@@ -1239,7 +1258,9 @@ def build_parser():
     parser.add_argument("--frame-id", default="world")
     parser.add_argument("--ground-z", type=float, default=None)
     parser.add_argument("--max-forward-distance", type=float, default=4.5)
-    parser.add_argument("--ray-hit-radius", type=float, default=0.10)
+    parser.add_argument("--robot-cylinder-radius", type=float, default=0.18)
+    parser.add_argument("--robot-cylinder-offset", type=float, default=0.18)
+    parser.add_argument("--map-resolution", type=float, default=0.05)
     parser.add_argument("--cloud-history-seconds", type=float, default=5.0)
     parser.add_argument("--cloud-history-frames", type=int, default=60)
     parser.add_argument("--jev-url", default="http://10.126.56.7:8771/decide")
@@ -1262,8 +1283,12 @@ def main():
     args, ros_args = parser.parse_known_args()
     if args.max_forward_distance <= 0.3:
         parser.error("max forward distance is too short")
-    if args.ray_hit_radius <= 0.0:
-        parser.error("ray hit radius must be positive")
+    if args.robot_cylinder_radius <= 0.0:
+        parser.error("robot cylinder radius must be positive")
+    if args.robot_cylinder_offset < 0.0:
+        parser.error("robot cylinder offset must be non-negative")
+    if args.map_resolution <= 0.0:
+        parser.error("map resolution must be positive")
     rclpy.init(args=ros_args)
     node = JevNavigation(args)
     try:
