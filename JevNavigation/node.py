@@ -51,6 +51,7 @@ from vlm_ground_projection import (  # noqa: E402
 from vlm_pixel_shadow import (  # noqa: E402
     bgr_to_image_message,
     draw_forward_guidance,
+    forward_guidance_paths,
     image_message_to_bgr,
     quaternion_matrix,
 )
@@ -498,7 +499,39 @@ class JevNavigation(Node):
         return state, macro
 
     def draw_candidates(self, image, camera_info, candidates):
-        annotated = draw_forward_guidance(image, camera_info)
+        annotated = image.copy()
+        paths = forward_guidance_paths(
+            camera_info, (image.shape[1], image.shape[0])
+        )
+        anchors = sorted(
+            (
+                float(candidate.pixel[1]),
+                float(candidate.pixel[0]),
+            )
+            for candidate in candidates
+            if candidate.pixel is not None
+        )
+        center = paths[2]
+        deltas = []
+        for row, pixel_x in anchors:
+            center_x = float(np.interp(row, center[:, 1], center[:, 0]))
+            deltas.append(pixel_x - center_x)
+        for path in paths:
+            if deltas:
+                path[:, 0] += np.interp(
+                    path[:, 1],
+                    [anchor[0] for anchor in anchors],
+                    deltas,
+                )
+            points = np.rint(path).astype(np.int32).reshape(-1, 1, 2)
+            color = (
+                (0, 255, 255)
+                if path is paths[2]
+                else (0, 0, 255)
+            )
+            cv2.polylines(
+                annotated, [points], False, color, 2, cv2.LINE_AA
+            )
         for candidate in candidates:
             if candidate.kind != "forward" or candidate.pixel is None:
                 continue

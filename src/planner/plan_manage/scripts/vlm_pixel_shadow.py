@@ -243,11 +243,37 @@ def forward_guidance_paths(camera_info, image_size, balance=0.3):
     scale = np.asarray(
         [width / base_width, height / base_height], dtype=np.float64
     )
-    vanishing = FORWARD_GUIDANCE_VANISHING_POINT * scale
+    center_x = float(rectified_matrix[0, 2])
+    vanishing = np.asarray(
+        [center_x, FORWARD_GUIDANCE_VANISHING_POINT[1] * scale[1]],
+        dtype=np.float64,
+    )
+    half_width = (
+        FORWARD_GUIDANCE_RIGHT_LOWER[0]
+        - FORWARD_GUIDANCE_VANISHING_POINT[0]
+    ) * scale[0]
     lower_points = (
-        FORWARD_GUIDANCE_LEFT_LOWER * scale,
-        FORWARD_GUIDANCE_RIGHT_LOWER * scale,
-        FORWARD_GUIDANCE_CENTER_LOWER * scale,
+        np.asarray(
+            [
+                center_x - half_width,
+                FORWARD_GUIDANCE_LEFT_LOWER[1] * scale[1],
+            ],
+            dtype=np.float64,
+        ),
+        np.asarray(
+            [
+                center_x + half_width,
+                FORWARD_GUIDANCE_RIGHT_LOWER[1] * scale[1],
+            ],
+            dtype=np.float64,
+        ),
+        np.asarray(
+            [
+                center_x,
+                FORWARD_GUIDANCE_CENTER_LOWER[1] * scale[1],
+            ],
+            dtype=np.float64,
+        ),
     )
     sample_fraction = np.linspace(0.0, 1.0, 96)[:, np.newaxis]
     paths = []
