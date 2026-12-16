@@ -52,11 +52,14 @@ target_link_libraries(yolo_overlay_node
 
 add_library(vlm_approval_panel SHARED
   src/vlm_approval_panel.cpp
+  src/vlm_approval_panel_jev.cpp
   include/plan_manage/vlm_approval_panel.hpp)
-target_include_directories(vlm_approval_panel PRIVATE include)
-ament_target_dependencies(vlm_approval_panel rclcpp rviz_common std_msgs jsoncpp)
+target_include_directories(vlm_approval_panel PRIVATE
+  include ${OpenCV_INCLUDE_DIRS})
+ament_target_dependencies(vlm_approval_panel
+  rclcpp rviz_common sensor_msgs std_msgs jsoncpp)
 target_link_libraries(vlm_approval_panel
-  Qt5::Network Qt5::Widgets jsoncpp_lib)
+  Qt5::Network Qt5::Widgets jsoncpp_lib ${OpenCV_LIBRARIES})
 pluginlib_export_plugin_description_file(rviz_common
   plugins_description.xml)
 
@@ -87,6 +90,7 @@ install(PROGRAMS
   scripts/clicked_waypoint_recorder.py
   scripts/mission_manager.py
   scripts/mission_state.py
+  scripts/vlm_camera.py
   scripts/vlm_common.py
   scripts/vlm_ground_projection.py
   scripts/vlm_pixel_shadow.py

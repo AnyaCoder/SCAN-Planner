@@ -6,10 +6,32 @@ import base64
 import json
 import math
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+
+from memory import PlanDecision, SubtaskMemory, one_line as _one_line
+
+
+JEV_SCENE_DESCRIPTION = (
+    "Current Go2 front-camera overlay.\n"
+    "Yellow center line: robot heading on the floor. Red side lines: forward "
+    "clearance corridor boundaries.\n"
+    "HIT: farthest forward ground point before an obstacle after double-cylinder "
+    "clearance. MID: halfway from the robot to HIT, useful before a wall or bend.\n"
+    "HIT/MID require visible labels; the two 15-degree turns require no label.\n"
+)
+JEV_ACTION_INSTRUCTION = (
+    "Choose HIT when HIT and MID are visible and the floor between the red lines "
+    "is clear. This is a forward case; do not turn. Choose MID only when HIT is "
+    "at a wall or bend and MID reaches the turn. If an obstacle enters or touches "
+    "the floor between the red lines, choose the turn that clears it: right for "
+    "an obstacle on the left, left for an obstacle on the right, and toward the "
+    "wider clear floor for a centered obstacle. Keep the chosen turn direction "
+    "while the obstacle stays on that side. The current image overrides older "
+    "action history. A HIT or MID option is valid only when its label is visible."
+)
 
 
 @dataclass(frozen=True)
@@ -21,6 +43,7 @@ class Candidate:
     target_xyz: tuple[float, float, float] | None = None
     pixel: tuple[int, int] | None = None
     radius_px: int = 10
+    yaw_delta_rad: float | None = None
 
     @property
     def option(self) -> str:
@@ -32,70 +55,20 @@ class JevDecision:
     action_id: str
     request_vlm: bool
     reason: str
+    request_text: str = ""
+    response_text: str = ""
 
 
-@dataclass(frozen=True)
-class PlanDecision:
-    status: str
-    subtask: str
-    completion: str
-    evidence: str
-    candidate_assessments: tuple[dict, ...] = ()
-
-
-@dataclass
-class SubtaskMemory:
-    task: str = ""
-    subtask: str = ""
-    completion: str = ""
-    lines: list[str] = field(default_factory=list)
-    trajectory: list[str] = field(default_factory=list)
-
-    def begin(self, task: str) -> None:
-        clean_task = _one_line(task)
-        self.task = clean_task
-        self.subtask = clean_task
-        self.completion = "完成原任务"
-        self.lines = [f"子任务开始：{clean_task}。"]
-        self.trajectory = []
-
-    def append(self, text: str) -> None:
-        line = _one_line(text)
-        if line:
-            self.lines.append(line)
-
-    def append_action(self, text: str) -> None:
-        self.append(text)
-
-    def apply_plan(self, plan: PlanDecision) -> None:
-        if plan.status == "continue":
-            self.append(f"VLM 判断：继续当前子任务；{plan.evidence}")
-            return
-        if plan.status == "complete":
-            self.append(f"VLM 判断：整个任务完成；{plan.evidence}")
-            return
-        completed = "；".join(self.lines)
-        self.trajectory.append(completed)
-        self.subtask = _one_line(plan.subtask)
-        self.completion = _one_line(plan.completion)
-        self.lines = [
-            f"VLM 判断：上一个子任务完成；{plan.evidence}",
-            f"子任务开始：{self.subtask}。",
-            f"完成条件：{self.completion}。",
-        ]
-
-    @property
-    def text(self) -> str:
-        return "\n".join(self.lines)
-
-    def snapshot(self) -> SubtaskMemory:
-        return SubtaskMemory(
-            task=self.task,
-            subtask=self.subtask,
-            completion=self.completion,
-            lines=list(self.lines),
-            trajectory=list(self.trajectory),
-        )
+def _history_text(history: list[dict[str, str]] | None) -> str:
+    if not history:
+        return "无"
+    blocks = []
+    for item in history:
+        role = str(item.get("role", "")).strip()
+        content = str(item.get("content", "")).strip()
+        if role and content:
+            blocks.append(f"[{role}]\n{content}")
+    return "\n\n".join(blocks) or "无"
 
 
 @dataclass
@@ -128,10 +101,6 @@ class MacroCandidate:
         )
 
 
-def _one_line(value: str) -> str:
-    return " ".join(str(value or "").split()).strip()
-
-
 def navigation_candidate(
     candidate_id: str,
     description: str,
@@ -153,6 +122,19 @@ def navigation_candidate(
             else (int(pixel[0]), int(pixel[1]))
         ),
         radius_px=int(radius_px or 10),
+    )
+
+
+def turn_candidate(side: str) -> Candidate:
+    direction = side.strip().lower()
+    if direction not in {"left", "right"}:
+        raise ValueError(f"unknown turn direction: {side}")
+    sign = 1.0 if direction == "left" else -1.0
+    return Candidate(
+        id=f"TURN_{direction.upper()}",
+        kind="turn",
+        description=f"turn {direction} 15 degrees",
+        yaw_delta_rad=sign * math.radians(15.0),
     )
 
 
@@ -365,26 +347,30 @@ def build_jev_decision(
     image_jpeg: bytes,
     jev_url: str,
     timeout_s: float = 20.0,
+    history: list[dict[str, str]] | None = None,
 ) -> JevDecision:
     if not candidates:
         raise RuntimeError("Jev request has no executable candidate")
     payload = {
-        "state": state,
+        "state": (
+            f"Conversation:\n{_history_text(history)}\n\n"
+            f"Current state:\n{state}"
+        ),
         "questions": [
             {
                 "name": "action",
-                "instruction": (
-                    "Choose one executable action that advances the current subtask. "
-                    "HIT reaches the forward obstacle intersection; MID stops halfway."
-                ),
+                "instruction": JEV_ACTION_INSTRUCTION,
                 "options": [candidate.option for candidate in candidates],
             },
             {
                 "name": "slow_plan",
-                "instruction": "Request a slower VLM update when scene evidence or subtask progress needs reevaluation.",
+                "instruction": (
+                    "Choose yes when the image changes the subtask assessment "
+                    "or the next motion needs a new plan."
+                ),
                 "options": [
-                    "no: continue with the current subtask",
-                    "yes: request a VLM update",
+                    "no: keep the current subtask",
+                    "yes: ask VLM to update the subtask",
                 ],
             },
         ],
@@ -407,6 +393,14 @@ def build_jev_decision(
         action_id=action_id,
         request_vlm=slow.startswith("yes"),
         reason=_one_line(answers.get("action", "")),
+        request_text=state,
+        response_text=json.dumps(
+            {
+                "action": answers.get("action", ""),
+                "slow_plan": answers.get("slow_plan", ""),
+            },
+            ensure_ascii=False,
+        ),
     )
 
 
@@ -415,10 +409,12 @@ def build_plan_payload(
     memory: SubtaskMemory,
     macro: list[MacroCandidate],
     front_jpeg: bytes,
-    topdown_jpeg: bytes | None,
     navigation_state: dict | None = None,
 ) -> tuple[str, list[bytes], str]:
-    macro_text = "; ".join(item.description for item in macro) or "none"
+    macro_text = ", ".join(
+        f"{item.id}={item.distance_m:.1f}m"
+        for item in macro
+    ) or "none"
     navigation_state = navigation_state or {}
     pose = navigation_state.get("robot_pose") or {}
     pose_text = (
@@ -436,59 +432,59 @@ def build_plan_payload(
         for item in recent_route[-8:]
     ) or "none"
     action = navigation_state.get("current_action") or {}
-    action_text = (
-        f"{action.get('id', '')} at {float(action.get('distance_m', 0.0)):.2f} m"
-        if action else "none"
-    )
-    prompt = f"""Update the long-horizon navigation plan from the current robot stop.
-
-Original task:
+    if action:
+        distance = action.get("distance_m")
+        action_text = (
+            f"{action.get('id', '')} at {float(distance):.2f} m"
+            if distance is not None
+            else f"{action.get('id', '')} executing"
+        )
+    else:
+        action_text = "none"
+    user_prompt = f"""原任务：
 {task}
 
-Current subtask:
+当前子任务：
 {memory.subtask}
 
-Completion condition:
+完成条件：
 {memory.completion}
 
-Append-only subtask memory:
+子任务记忆：
 {memory.text}
 
-Earlier completed subtask summaries:
-{" | ".join(memory.trajectory[-3:]) or "none"}
+已完成子任务：
+{" | ".join(memory.trajectory[-3:]) or "无"}
 
-Program-generated reachable macro choices:
-{macro_text}
-
-Current robot pose:
+当前位姿：
 {pose_text}
 
-Recent actual route:
+最近路线：
 {route_text}
 
-Current executed action:
+当前动作：
 {action_text}
 
-Attached images:
-Image 1: current front camera, including floor guidance and executable HIT/MID candidates.
-{"Image 2: current top-down navigation map." if topdown_jpeg else "No top-down image is attached."}
+通道距离：
+{macro_text}
 
-Use the front camera and top-down map as current evidence. Return only JSON:
-{{"status":"continue|advance|complete","subtask":"...","completion":"...","evidence":"...","candidate_assessment":[{{"id":"M_front","evidence":"...","visited":false,"reachable":true}}]}}
-
-- continue: the current subtask remains appropriate.
-- advance: the current subtask is complete; provide the next executable subtask.
-- complete: the whole original task is complete.
-- candidate_assessment: cite the program candidate id and current visual evidence. Keep geometric state unless the image proves otherwise.
+图片：
+图1：前置相机，标有 Jev 可选的 HIT/MID 地面点。
 """
     images = [front_jpeg]
-    if topdown_jpeg:
-        images.append(topdown_jpeg)
-    return prompt, images, (
-        "You are the slow planner for a Go2 office-navigation system. "
-        "Use the supplied visual evidence and compact route memory. "
-        "Return the requested JSON object."
+    system_prompt = (
+        "你是 Go2 长程导航的慢规划器，负责管理子任务、完成条件和子任务记忆。"
+        "Jev 根据当前画面选择可见的 HIT/MID 地面点或左转、右转 15 度。你的输出只包含子任务"
+        "状态、下一子任务、完成条件和一句画面依据。\n\n"
+        "判断当前子任务：\n"
+        "- continue：继续当前子任务，subtask 和 completion 为空。\n"
+        "- advance：当前子任务完成，给出下一个子任务和完成条件。\n"
+        "- complete：整个原任务完成，subtask 和 completion 为空。\n"
+        "evidence 用一句中文说明决定性画面证据。\n\n"
+        '只返回 JSON：{"status":"continue|advance|complete","subtask":"...",'
+        '"completion":"...","evidence":"..."}'
     )
+    return user_prompt, images, system_prompt
 
 
 def request_plan_update(
@@ -498,25 +494,29 @@ def request_plan_update(
     memory: SubtaskMemory,
     macro: list[MacroCandidate],
     front_jpeg: bytes,
-    topdown_jpeg: bytes | None,
     timeout_s: float = 60.0,
     navigation_state: dict | None = None,
-    on_context: Callable[[str, str, list[tuple[str, bytes]]], None] | None = None,
+    on_context: Callable[
+        [str, str, list[tuple[str, bytes]], list[dict[str, str]]],
+        None,
+    ]
+    | None = None,
 ) -> PlanDecision:
-    prompt, images, system_prompt = build_plan_payload(
+    user_prompt, images, system_prompt = build_plan_payload(
         memory.task,
         memory,
         macro,
         front_jpeg,
-        topdown_jpeg,
         navigation_state,
     )
     if on_context is not None:
-        labelled_images = [("图1 前置相机", front_jpeg)]
-        if topdown_jpeg:
-            labelled_images.append(("图2 俯视图", topdown_jpeg))
-        on_context(system_prompt, prompt, labelled_images)
-    content = [{"type": "text", "text": prompt}]
+        on_context(
+            system_prompt,
+            user_prompt,
+            [("图1 前置相机", front_jpeg)],
+            [dict(item) for item in memory.vlm_history],
+        )
+    content = [{"type": "text", "text": user_prompt}]
     for image in images:
         content.append(
             {
@@ -529,12 +529,14 @@ def request_plan_update(
                 },
             }
         )
+    messages = [
+        {"role": "system", "content": system_prompt},
+        *[dict(item) for item in memory.vlm_history],
+        {"role": "user", "content": content},
+    ]
     payload = {
         "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": content},
-        ],
+        "messages": messages,
         "max_tokens": 320,
         "temperature": 0,
         "chat_template_kwargs": {"enable_thinking": False},
@@ -547,7 +549,11 @@ def request_plan_update(
     )
     message = response["choices"][0]["message"]
     text = message.get("content") or message.get("reasoning_content") or ""
-    return parse_plan_decision(text)
+    return replace(
+        parse_plan_decision(text),
+        request_text=user_prompt,
+        response_text=str(text).strip(),
+    )
 
 
 def parse_plan_decision(text: str) -> PlanDecision:
