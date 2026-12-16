@@ -105,8 +105,14 @@ front_camera_calibration_running() {
   pgrep -f 'go2_camera_calibration.*front_camera_calibration\.launch\.py' >/dev/null 2>&1
 }
 
-front_camera_overlay_running() {
-  pgrep -f 'yolo_overlay_node( |$)' >/dev/null 2>&1
+front_camera_decoder_start() {
+  local local_ws=$1
+  local log_dir=$2
+  front_camera_decoder_running && return 0
+  printf '启动相机 C++ 解码...\n'
+  setsid -f bash -c \
+    "cd $(printf '%q' "$local_ws") && exec ros2 run image_transport republish compressed in/compressed:=$(printf '%q' "$CAMERA_COMPRESSED_TOPIC") raw out:=$(printf '%q' "$CAMERA_TOPIC")" \
+    >"$log_dir/camera_decoder.log" 2>&1 </dev/null
 }
 
 front_camera_start() {
@@ -115,6 +121,11 @@ front_camera_start() {
   local tools_dir=$3
   local log_dir=$4
   mkdir -p "$log_dir"
+
+  # The legacy VLM consumes raw images; Jev decodes the compressed stream itself.
+  if [[ ${SCAN_JEV_NAVIGATION:-0} == 0 ]]; then
+    front_camera_decoder_start "$local_ws" "$log_dir"
+  fi
 
   if ! front_camera_calibration_running; then
     if ros2 pkg prefix go2_camera_calibration >/dev/null 2>&1; then
@@ -125,13 +136,6 @@ front_camera_start() {
     else
       printf '警告: go2_camera_calibration 未构建，CameraInfo 和相机静态 TF 不会发布\n' >&2
     fi
-  fi
-
-  if ! front_camera_decoder_running && ! front_camera_overlay_running; then
-    printf '启动相机 C++ 解码...\n'
-    setsid -f bash -c \
-      "cd $(printf '%q' "$local_ws") && exec ros2 run image_transport republish compressed in/compressed:=$(printf '%q' "$CAMERA_COMPRESSED_TOPIC") raw out:=$(printf '%q' "$CAMERA_TOPIC")" \
-      >"$log_dir/camera_decoder.log" 2>&1 </dev/null
   fi
 
   if ! front_camera_relay_running; then

@@ -26,6 +26,7 @@ CLICKED_WAYPOINTS_DRIVE=${SCAN_CLICKED_WAYPOINTS_DRIVE:-0}
 YOLO_ENABLE=${SCAN_YOLO_ENABLE:-0}
 SEMANTIC_ENABLE=${SCAN_SEMANTIC_ENABLE:-0}
 VLM_ENABLE=${SCAN_VLM_ENABLE:-1}
+JEV_ENABLE=${SCAN_JEV_ENABLE:-${SCAN_JEV_NAVIGATION:-0}}
 PROFOCUS_ENABLE=${SCAN_PROFOCUS:-0}
 if [[ "$PROFOCUS_ENABLE" == "1" ]]; then
   VLM_ENABLE=0
@@ -68,6 +69,12 @@ case "$VLM_ENABLE" in
   0|false|off) VLM_ENABLED=0 ;;
   *) die "SCAN_VLM_ENABLE 只能是 1/0: $VLM_ENABLE" ;;
 esac
+case "$JEV_ENABLE" in
+  1|true|on) JEV_ENABLED=1 ;;
+  0|false|off) JEV_ENABLED=0 ;;
+  *) die "SCAN_JEV_ENABLE 只能是 1/0: $JEV_ENABLE" ;;
+esac
+export SCAN_JEV_NAVIGATION=$JEV_ENABLED
 cleanup_on_exit() {
   local rc=$?
   if (( rc != 0 && CLEANUP_ON_FAILURE == 1 )); then
@@ -387,6 +394,7 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_SEMANTIC_ENABLE=0               1/0，是否启动 SegFormer-B0 室内语义分割
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
   SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 落点节点
+  SCAN_JEV_ENABLE=0                    1/0，默认关闭 Jev 和 A4000 Visual Jev
   SCAN_MISSION_ENABLE=1                1/0，是否启动长程任务状态机
   SCAN_CAUTIOUS_MODE=1                 1/0，谨慎模式（0.4 m/s、0.3 m/s²），可在 RViz 切换
   SCAN_PROFOCUS=1                      使用 ProFocus 和对应的 RViz 审批
@@ -482,23 +490,27 @@ else
 fi
 start_local wifi_bridge \
   "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT"
-wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi clock offset" 25 || \
+wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi timestamps:" 25 || \
   { tail -n 80 "$LOCAL_LOG_DIR/wifi_bridge.log" >&2 2>/dev/null || true; die "工作站 TCP 桥未连上 Go2"; }
 wait_local_topic /tf 25 || die "本地 TCP 桥未发布 /tf"
 wait_local_topic /LIO/clouds_lidar 30 || die "本地 TCP 桥未转发 /LIO/clouds_lidar"
 wait_local_topic /grid_map/occupancy 30 || die "本地 TCP 桥未转发 /grid_map/occupancy"
 if (( CAMERA_ENABLED == 1 )); then
   front_camera_start "$LOCAL_WS" "$LOCAL_PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
-  if wait_local_topic "$CAMERA_TOPIC" 8; then
+  if wait_local_topic "$CAMERA_COMPRESSED_TOPIC" 8; then
     printf '前置相机已接入: %s (%s Hz, 独立进程直连)\n' "$CAMERA_URL" "$CAMERA_FPS"
   else
     printf '警告: 前置相机暂未出图，检查 Go2 的 %s\n' "$CAMERA_URL" >&2
   fi
-  printf '启动 A4000 Visual Jev（TensorRT W4A16 整图，GPU %s）\n' "$VISUAL_JEV_GPU"
-  VISUAL_JEV_SERVER_HOST="$VISUAL_JEV_SERVER_HOST" \
-    VISUAL_JEV_HOST="$VISUAL_JEV_HOST" VISUAL_JEV_GPU="$VISUAL_JEV_GPU" \
-    VISUAL_JEV_PORT="$VISUAL_JEV_PORT" \
-    "$SCRIPT_DIR/start_visual_jev_a4000.sh" || die "A4000 TensorRT Visual Jev 未就绪"
+  if (( JEV_ENABLED == 1 )); then
+    printf '启动 A4000 Visual Jev（TensorRT W4A16 整图，GPU %s）\n' "$VISUAL_JEV_GPU"
+    VISUAL_JEV_SERVER_HOST="$VISUAL_JEV_SERVER_HOST" \
+      VISUAL_JEV_HOST="$VISUAL_JEV_HOST" VISUAL_JEV_GPU="$VISUAL_JEV_GPU" \
+      VISUAL_JEV_PORT="$VISUAL_JEV_PORT" \
+      "$SCRIPT_DIR/start_visual_jev_a4000.sh" || die "A4000 TensorRT Visual Jev 未就绪"
+  else
+    printf '已跳过 A4000 Visual Jev（SCAN_JEV_ENABLE=0）\n'
+  fi
 fi
 if (( YOLO_ENABLED == 1 )); then
   if (( CAMERA_ENABLED == 1 )); then
@@ -518,7 +530,8 @@ if (( SEMANTIC_ENABLED == 1 )); then
 fi
 if (( VLM_ENABLED == 1 )); then
   if (( CAMERA_ENABLED == 1 )); then
-    if ! SCAN_REMOTE_SSH="$GO2_HOST" SCAN_REMOTE_ROOT="$REMOTE_ROOT" \
+    if ! SCAN_JEV_NAVIGATION="$JEV_ENABLED" \
+        SCAN_REMOTE_SSH="$GO2_HOST" SCAN_REMOTE_ROOT="$REMOTE_ROOT" \
         "$SCRIPT_DIR/start_vlm_pixel_shadow.sh"; then
       printf '警告: VLM 未启动；Front Camera 叠加图可能不可用。\n' >&2
     fi

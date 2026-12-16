@@ -7,7 +7,6 @@ source "$SCRIPT_DIR/stack_lib.sh"
 
 LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_WS=${SCAN_LOCAL_WS:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
-LOCAL_PYTHON_EXECUTABLE=${SCAN_PYTHON:-/usr/bin/python3}
 
 front_camera_defaults || true
 
@@ -28,9 +27,9 @@ else
   exit 1
 fi
 
-if front_camera_relay_running && ! front_camera_decoder_running; then
+if [[ ${SCAN_JEV_NAVIGATION:-0} == 0 ]] && front_camera_relay_running && ! front_camera_decoder_running; then
   printf '恢复普通相机解码...\n'
-  front_camera_start "$LOCAL_WS" "$LOCAL_PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
+  front_camera_decoder_start "$LOCAL_WS" "$LOCAL_LOG_DIR"
 fi
 
 printf 'YOLO 叠框已停止。\n'

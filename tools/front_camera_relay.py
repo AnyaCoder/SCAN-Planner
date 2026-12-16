@@ -2,10 +2,10 @@
 """Pull the Go2 front-camera JPEG stream and publish a compressed ROS image."""
 
 import argparse
+import http.client
 import os
-import threading
 import time
-from urllib.request import urlopen
+from urllib.parse import urlsplit
 
 import rclpy
 from rclpy.node import Node
@@ -21,31 +21,41 @@ class FrontCameraRelay(Node):
         self.frame_id = frame_id
         self.last_sequence = None
         self.last_warning = 0.0
+        parsed = urlsplit(url)
+        if parsed.scheme != "http" or not parsed.hostname:
+            raise ValueError("camera URL must be an http URL")
+        self.host = parsed.hostname
+        self.port = parsed.port or 80
+        self.path = parsed.path or "/"
+        if parsed.query:
+            self.path += "?" + parsed.query
         qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE)
         self.publisher = self.create_publisher(CompressedImage, topic, qos)
-        self._stop = threading.Event()
-        self._thread = threading.Thread(
-            target=self._run, name="front-camera-poller", daemon=True
-        )
-        self._thread.start()
+        self.timer = self.create_timer(1.0 / self.fps, self.poll)
         self.get_logger().info(
             "direct camera %s -> %s at up to %.1f Hz"
             % (self.url, topic, self.fps)
         )
 
-    def _run(self):
-        while not self._stop.is_set() and rclpy.ok():
-            started = time.monotonic()
-            self.poll()
-            remaining = 1.0 / self.fps - (time.monotonic() - started)
-            if remaining > 0.0:
-                self._stop.wait(remaining)
-
     def poll(self):
+        connection = None
         try:
-            with urlopen(self.url, timeout=1.0) as response:
-                sequence = response.headers.get("X-Frame-Sequence")
-                data = response.read(4 * 1024 * 1024)
+            connection = http.client.HTTPConnection(
+                self.host, self.port, timeout=1.0
+            )
+            connection.request(
+                "GET", self.path, headers={"Accept": "image/jpeg"}
+            )
+            response = connection.getresponse()
+            if response.status != 200:
+                raise RuntimeError("camera returned HTTP %d" % response.status)
+            sequence = response.getheader("X-Frame-Sequence")
+            length = int(response.getheader("Content-Length", "0"))
+            if length <= 0 or length > 4 * 1024 * 1024:
+                raise RuntimeError("camera returned an invalid JPEG length")
+            data = response.read(length)
+            if len(data) != length:
+                raise RuntimeError("camera returned a truncated JPEG")
             if sequence is not None and sequence == self.last_sequence:
                 return
             message = CompressedImage()
@@ -60,10 +70,14 @@ class FrontCameraRelay(Node):
             if now - self.last_warning >= 10.0:
                 self.get_logger().warning("front camera unavailable: %s" % (exc,))
                 self.last_warning = now
+        finally:
+            if connection is not None:
+                connection.close()
 
     def stop(self):
-        self._stop.set()
-        self._thread.join(timeout=1.0)
+        if self.timer is not None:
+            self.destroy_timer(self.timer)
+            self.timer = None
 
 
 def main():

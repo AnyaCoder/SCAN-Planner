@@ -8,7 +8,8 @@
 
 ## 当前 Scan 栈：A4000 TensorRT 服务
 
-当前 `start_scan_stack.sh` 在前置相机启用时，会把已构建的整图引擎启动在
+Jev 默认关闭。设置 `SCAN_JEV_ENABLE=1`（或兼容的 `SCAN_JEV_NAVIGATION=1`）
+后，`start_scan_stack.sh` 会在前置相机启用时，把已构建的整图引擎启动在
 A4000 `10.126.56.7`，使用 TensorRT 10.13 和空闲 GPU 0。模型和插件已在服务器：
 
 ```text

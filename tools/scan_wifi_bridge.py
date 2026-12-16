@@ -308,30 +308,6 @@ class FrameStore:
             session.offer(item, key)
 
 
-def shift_stamp(stamp, delta_s):
-    if stamp.sec == 0 and stamp.nanosec == 0:
-        return
-    stamp_ns = stamp.sec * 1000000000 + stamp.nanosec + int(round(delta_s * 1000000000))
-    stamp.sec, stamp.nanosec = divmod(stamp_ns, 1000000000)
-
-
-def shift_message_time(message, delta_s):
-    if delta_s == 0.0:
-        return
-    if hasattr(message, "header"):
-        shift_stamp(message.header.stamp, delta_s)
-    if hasattr(message, "transforms"):
-        for transform in message.transforms:
-            shift_stamp(transform.header.stamp, delta_s)
-    if hasattr(message, "poses"):
-        for pose in message.poses:
-            shift_stamp(pose.header.stamp, delta_s)
-
-
-def clock_value(payload):
-    return float(payload.decode("ascii"))
-
-
 def clock_frame(topic, value):
     return encode_frame(topic, "clock", ("%.9f" % value).encode("ascii"))
 
@@ -366,11 +342,9 @@ def synchronize_clock(conn):
     topic, type_name, payload = frame
     if topic != CLOCK_ACK or type_name != "clock":
         raise ValueError("unexpected clock response %s (%s)" % (topic, type_name))
-    probe_received, subscriptions = clock_ack_value(payload)
-    response_received = time.time()
-    offset_s = ((probe_sent - probe_received) + (response_received - probe_received)) / 2.0
-    conn.sendall(clock_frame(CLOCK_APPLY, offset_s))
-    return offset_s, subscriptions
+    _, subscriptions = clock_ack_value(payload)
+    conn.sendall(clock_frame(CLOCK_APPLY, 0.0))
+    return subscriptions
 
 
 class ServerNode(Node):
@@ -437,7 +411,7 @@ def serve_connection(conn, peer, node):
     conn.settimeout(10.0)
     node.get_logger().info("Wi-Fi client connected: %s" % (peer,))
     try:
-        offset_s, subscriptions = synchronize_clock(conn)
+        subscriptions = synchronize_clock(conn)
     except Exception:
         node.get_logger().warning("Wi-Fi clock sync failed: %s" % traceback.format_exc())
         conn.close()
@@ -455,10 +429,9 @@ def serve_connection(conn, peer, node):
 
     session = ClientSession(conn, peer, subscriptions)
     node.get_logger().info(
-        "Wi-Fi clock offset for %s: Go2 - workstation = %.6f s, topics=%s"
+        "Wi-Fi client %s: native timestamps, topics=%s"
         % (
             peer,
-            offset_s,
             "all" if subscriptions is None else len(subscriptions),
         )
     )
@@ -552,7 +525,6 @@ class ClientNode(Node):
         self._connection = None
         self._connection_lock = threading.Lock()
         self._send_lock = threading.Lock()
-        self._clock_offset = 0.0
         self._topic_publishers = {}
         for topic in DOWNLINK:
             group = ReentrantCallbackGroup()
@@ -573,13 +545,7 @@ class ClientNode(Node):
         with self._connection_lock:
             self._connection = None
 
-    def set_clock_offset(self, offset_s):
-        self._clock_offset = offset_s
-
     def on_downlink(self, spec, msg):
-        # SCAN echoes the original goal stamp as its navigation request ID.
-        if spec.name not in ("/move_base_simple/goal", "/planning/mission_goal"):
-            shift_message_time(msg, self._clock_offset)
         frame = encode_frame(spec.name, spec.type_name, serialize_message(msg))
         with self._connection_lock:
             conn = self._connection
@@ -608,7 +574,6 @@ class ClientNode(Node):
             publisher = self.create_publisher(message_cls, topic, qos)
             self._topic_publishers[topic] = publisher
         message = deserialize_message(payload, message_cls)
-        shift_message_time(message, -self._clock_offset)
         publisher.publish(message)
 
 
@@ -668,11 +633,9 @@ def run_client(args):
                         )
                         continue
                     if topic == CLOCK_APPLY and type_name == "clock":
-                        offset_s = clock_value(payload)
-                        node.set_clock_offset(offset_s)
                         node.attach(conn)
                         node.get_logger().info(
-                            "Wi-Fi clock offset: Go2 - workstation = %.6f s" % offset_s
+                            "Wi-Fi timestamps: native Go2 time (no offset)"
                         )
                         continue
                     node.publish_uplink(topic, type_name, payload)
