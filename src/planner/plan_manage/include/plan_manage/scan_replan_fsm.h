@@ -118,7 +118,6 @@ namespace scan_planner
     std::string navigation_goal_id_;
     Eigen::Vector2d navigation_requested_xy_{Eigen::Vector2d::Zero()};
     bool mission_goal_{false};
-    rclcpp::Time mission_lease_until_;
     rclcpp::Time last_odom_at_, last_cloud_at_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr mission_goal_sub_;
     rclcpp::Subscription<std_msgs::msg::String>::SharedPtr navigation_command_sub_;

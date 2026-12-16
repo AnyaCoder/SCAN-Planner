@@ -63,7 +63,7 @@ class ProFocus(Node):
         self.camera_waypoints = []
         self.overlay_received = 0.0
         self.still_since = None
-        self.deadline = self.lease_at = self.settle_after = 0.0
+        self.deadline = self.settle_after = 0.0
         self.last_map_at = 0.0
         self.observation_wait = ""
         self.receipt = self.stop_reason = None
@@ -351,7 +351,6 @@ class ProFocus(Node):
         stamp = self.get_clock().now().to_msg()
         self.goal_id = f"{stamp.sec}:{stamp.nanosec}"
         self.deadline = monotonic() + 90
-        self.lease_at = monotonic() + 0.5
         goal = PoseStamped()
         goal.header.frame_id, goal.header.stamp = self.frame, stamp
         goal.pose.position.x = action.target.x
@@ -436,7 +435,6 @@ class ProFocus(Node):
         elif self.stop_reason is None:
             self.stop_reason = reason
             self.deadline = monotonic() + 4
-            self.lease_at = 0.0
             self.send(f"cancel {self.goal_id}")
             self.publish_status("STOPPING", reason)
 
@@ -503,9 +501,6 @@ class ProFocus(Node):
                 self.finish("ABORTED", self.stop_reason)
         elif now >= self.deadline:
             self.stop("等待 SCAN 回执或停稳超时")
-        elif now >= self.lease_at and self.receipt is None:
-            self.send(f"{'cancel' if self.stop_reason else 'lease'} {self.goal_id}")
-            self.lease_at = now + 0.5
 
 
 def main():

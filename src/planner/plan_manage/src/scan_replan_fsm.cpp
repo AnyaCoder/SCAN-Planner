@@ -232,8 +232,6 @@ namespace scan_planner
     }
 
     mission_goal_ = mission;
-    if (mission)
-      mission_lease_until_ = node_->now() + rclcpp::Duration::from_seconds(3.0);
 
     auto goal = *msg;
     goal.pose.position.z = odom_pos_(2);
@@ -644,11 +642,6 @@ namespace scan_planner
 
   void SCANReplanFSM::execFSMCallback()
   {
-    if (mission_goal_ && node_->now() >= mission_lease_until_)
-    {
-      cancelMissionGoal("Mission connection lease expired");
-      return;
-    }
     if (mission_turn_)
     {
       const auto now = node_->now();
@@ -1043,16 +1036,13 @@ namespace scan_planner
       if (have_target_ && exec_state_ == EXEC_TRAJ)
         changeFSMExecState(REPLAN_TRAJ, "CAUTIOUS_MODE");
     }
-    else if (command == "lease" || command == "cancel")
+    else if (command == "cancel")
     {
       std::string goal_id;
       input >> goal_id;
       if (!mission_goal_ || goal_id != navigation_goal_id_)
         return;
-      if (command == "lease")
-        mission_lease_until_ = node_->now() + rclcpp::Duration::from_seconds(3.0);
-      else
-        cancelMissionGoal("Mission requested a stop");
+      cancelMissionGoal("Mission requested a stop");
     }
     else if (command == "turn")
     {
@@ -1073,7 +1063,6 @@ namespace scan_planner
       const auto now = node_->now();
       mission_yaw_ = std::remainder(yaw, 2.0 * M_PI);
       mission_turn_ = mission_goal_ = true;
-      mission_lease_until_ = now + rclcpp::Duration::from_seconds(3.0);
       turn_deadline_ = now + rclcpp::Duration::from_seconds(20.0);
       turn_aligned_since_ = now;
       std_msgs::msg::Float64 target;

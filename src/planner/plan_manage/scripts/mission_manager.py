@@ -175,8 +175,6 @@ class MissionManager(Node):
             return
         if self.machine.phase == Phase.STOPPING:
             self.send_scan_command("cancel")
-        elif self.latest_odom_at is not None and now - self.latest_odom_at < 1.0:
-            self.send_scan_command("lease")
 
     def send_scan_command(self, command):
         self.navigation_command_pub.publish(String(data=f"{command} {self.machine.goal_id}"))

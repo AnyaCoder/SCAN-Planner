@@ -461,11 +461,7 @@ class MissionMachine:
             label = "SCAN 已取消目标，等待停稳。"
             if self.phase != Phase.STOPPING:
                 self.phase = Phase.STOPPING
-                self.completion_reason = (
-                    "Go2 已取消目标，工作站与规划器的连接中断。"
-                    if status.get("detail") == "Mission connection lease expired"
-                    else "SCAN 已取消目标。"
-                )
+                self.completion_reason = "SCAN 已取消目标。"
                 self.motion_deadline = now + self.stop_timeout
             self.pending_stop = PendingStop(label, "abort")
             self.reason = label
