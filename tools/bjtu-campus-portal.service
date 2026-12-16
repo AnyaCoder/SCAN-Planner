@@ -1,0 +1,10 @@
+[Unit]
+Description=BJTU campus portal curl login on wlan1
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/bjtu-campus-portal.sh
+TimeoutStartSec=240
+
+[Install]
+WantedBy=default.target
