@@ -31,7 +31,7 @@ FAST-LIO 的 `/Odometry` 只有约 10 Hz，且原始 twist 不适合作为控制
 
 `/LIO/odom_imu` 是经过世界校准的 IMU-body 位姿，和 `/cloud_registered_body` 同属 `body` 系。`/LIO/odom_vehicle` 是用于底盘控制的 `base` 位姿：启动后第一帧静止位姿会建立 `IMU -> base` 安装旋转，使 `base` 从水平姿态开始；此后保留真实的 roll/pitch/yaw 变化。若启动时机器人不在水平面，将 `align_base_on_start` 设为 `false`，改用固定安装外参。
 
-默认把 `/utlidar/cloud_base` 与 MID-360 的 `/cloud_registered_body` 合并后再发布到 `/LIO/clouds_lidar`。Go2 原生 LiDAR 仍直接使用 Unitree 已写入 `/utlidar/cloud_base` 的出厂外参，但静止重叠扫描发现该点云在车体系仍有约 `x=-0.234 m、y=0.101 m、yaw=-1.97 deg` 的残余误差，因此由 `secondary_transform_*` 做一层二维校正。该校正只作用于 L1，不改变 MID-360 链路。第二雷达用于补 MID-360 的盲区和机器人脚下近场；超过 `secondary_cloud_max_age` 的旧帧不会被融合。若需要恢复单 MID-360，设置 `secondary_cloud_enabled:=false`。
+默认把 `/utlidar/cloud_base` 与 MID-360 的 `/cloud_registered_body` 合并后再发布到 `/LIO/clouds_lidar`。`/utlidar/cloud_base` 已经由 Unitree 变换到 Go2 的 `base_link`，L1 的物理安装原点仍在 `base_link` 的 `x=0.28945 m、y=0、z=-0.046825 m`。`secondary_transform_*` 只负责固定的 `base_link -> body` 变换：平移 `x=0.068127 m、y=-0.025234 m、z=-0.076623 m` 来自相机-LiDAR 标定得到的 `body` 原点在 `base_link` 中的位置，旋转沿用已经验证过地面水平的 `roll=0.70759 deg、pitch=-13.25043 deg、yaw=-2.02099 deg`。不要再用自由 ICP 的平移量吸收平面配准误差，那会把 L1 感知原点整体拉离真实安装位置。变换后 L1 原点位于 `body` 约 `x=0.360 m、y=-0.035 m、z=-0.056 m`，落在前圆柱偏前的位置。该校正只作用于 L1，不改变 MID-360 链路。第二雷达用于补 MID-360 的盲区和机器人脚下近场；超过 `secondary_cloud_max_age` 的旧帧不会被融合。若需要恢复单 MID-360，设置 `secondary_cloud_enabled:=false`。
 
 bridge 将里程计坐标系改写为 `world` / `base`，并在 `/tf` 上随每帧发布 `base -> body` 安装旋转（不在 `/tf_static`，不是单位四元数）。FAST-LIO 启动时必须设置 `tf_topic:=/fastlio/tf`，否则其 `camera_init -> body` 会和 `base -> body` 冲突，使 `body` 有两个父节点并破坏 TF 树。`/cloud_registered_body` 在 C++ 中与第二雷达合并、按 z 过滤后以 `PointCloud2` 转发，不进入 Python 反序列化；SCAN 侧使用 `/LIO/odom_imu` 做 `body -> world` 变换，因此实机启动参数为 `lidar_need_extrinsic:=false`。
 

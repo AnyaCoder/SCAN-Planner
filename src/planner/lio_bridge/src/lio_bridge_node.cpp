@@ -240,6 +240,15 @@ public:
         output_frame_id_.c_str(), output_child_frame_id_.c_str(),
         world_alignment_.x(), world_alignment_.y(), world_alignment_.z(),
         world_alignment_.w());
+    if (secondary_cloud_enabled_) {
+      RCLCPP_INFO(
+        get_logger(),
+        "L1 transform: xyz=(%.6f, %.6f, %.6f) m, "
+        "rpy=(%.5f, %.5f, %.5f) deg",
+        secondary_transform_x_, secondary_transform_y_,
+        secondary_transform_z_, secondary_transform_roll_deg_,
+        secondary_transform_pitch_deg_, secondary_transform_yaw_deg_);
+    }
   }
 
 private:

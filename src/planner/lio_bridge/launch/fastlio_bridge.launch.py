@@ -21,9 +21,11 @@ def generate_launch_description():
         DeclareLaunchArgument("secondary_cloud_enabled", default_value="true"),
         DeclareLaunchArgument("secondary_cloud_topic", default_value="/utlidar/cloud_base"),
         DeclareLaunchArgument("secondary_cloud_max_age", default_value="0.20"),
-        DeclareLaunchArgument("secondary_transform_x", default_value="-0.192417"),
-        DeclareLaunchArgument("secondary_transform_y", default_value="0.101337"),
-        DeclareLaunchArgument("secondary_transform_z", default_value="-0.176890"),
+        DeclareLaunchArgument("secondary_transform_x", default_value="0.068127"),
+        DeclareLaunchArgument("secondary_transform_y", default_value="-0.025234"),
+        DeclareLaunchArgument("secondary_transform_z", default_value="-0.076623"),
+        DeclareLaunchArgument("secondary_transform_roll_deg", default_value="0.70759"),
+        DeclareLaunchArgument("secondary_transform_pitch_deg", default_value="-13.25043"),
         DeclareLaunchArgument("secondary_transform_yaw_deg", default_value="-2.02099"),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
         Node(
@@ -48,6 +50,10 @@ def generate_launch_description():
                         "secondary_transform_y"),
                     "secondary_transform_z": LaunchConfiguration(
                         "secondary_transform_z"),
+                    "secondary_transform_roll_deg": LaunchConfiguration(
+                        "secondary_transform_roll_deg"),
+                    "secondary_transform_pitch_deg": LaunchConfiguration(
+                        "secondary_transform_pitch_deg"),
                     "secondary_transform_yaw_deg": LaunchConfiguration(
                         "secondary_transform_yaw_deg"),
                     "output_vehicle_topic": "/LIO/odom_vehicle",
