@@ -387,6 +387,7 @@ class ServerNode(Node):
                 lambda msg, spec=topic: self.on_uplink(spec, msg),
                 make_qos(topic.profile),
                 callback_group=group,
+                raw=topic.message_cls is not Marker,
             )
         if LowState is not None:
             self.create_subscription(
@@ -427,10 +428,14 @@ class ServerNode(Node):
             return
         self.last_emit[key] = now
         try:
+            if isinstance(msg, (bytes, bytearray, memoryview)):
+                payload = bytes(msg)
+            else:
+                payload = serialize_message(msg)
             item = (
                 spec.name,
                 spec.type_name,
-                serialize_message(msg),
+                payload,
                 spec.compress,
             )
             self.store.push(item, persistent, key)
