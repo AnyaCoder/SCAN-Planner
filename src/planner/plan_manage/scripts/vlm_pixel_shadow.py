@@ -1139,9 +1139,8 @@ class VlmPixelShadow(Node):
                 )
                 return
 
-            # Every VLM request is an on-demand observation. The five-second
-            # point-cloud window is already in Go2 memory, so this renders a
-            # snapshot without starting another scan.
+            # Every VLM request is an on-demand observation rendered from the
+            # five-second history already held by this workstation process.
             self.get_logger().info(
                 "Capturing a fresh navigation snapshot for query generation %d"
                 % query_generation
@@ -1840,40 +1839,61 @@ class VlmPixelShadow(Node):
         camera_path = Path(self.args.navigation_camera_image)
         topdown_path = Path(self.args.navigation_topdown_image)
         metadata_path = Path(self.args.navigation_metadata_path)
-        script = Path(self.args.navigation_snapshot_script)
-        if not script.is_file():
-            raise RuntimeError(
-                "camera+top-down snapshot script is missing: %s" % script
-            )
-        completed = subprocess.run(
-            [str(script)],
-            cwd=str(LOCAL_WS),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=self.args.navigation_snapshot_timeout,
-            check=False,
-        )
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()
-            raise RuntimeError(
-                "camera+top-down snapshot failed: %s" % detail[-600:]
-            )
+        with self.lock:
+            image = None if self.latest_image is None else self.latest_image.copy()
+            header = self.latest_image_header
+            pose = self.latest_odom_pose
+        if image is None or header is None:
+            raise RuntimeError("camera frame unavailable for navigation snapshot")
+        if pose is None:
+            raise RuntimeError("odometry unavailable for navigation snapshot")
 
-        if not (
-            camera_path.is_file()
-            and topdown_path.is_file()
-            and metadata_path.is_file()
-        ):
-            raise RuntimeError(
-                "camera+top-down snapshot did not produce images and metadata"
-            )
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        return (
-            camera_path,
-            topdown_path,
-            metadata,
+        position, rotation, yaw_deg = pose
+        snapshot = self.lidar_cloud_snapshot(Time.from_msg(header.stamp))
+        topdown, metadata = self.render_local_topdown(
+            snapshot, position, rotation, yaw_deg
         )
+
+        sequence = 1
+        try:
+            previous = json.loads(metadata_path.read_text(encoding="utf-8"))
+            sequence = int(previous.get("snapshot_sequence") or 0) + 1
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+
+        camera_path.parent.mkdir(parents=True, exist_ok=True)
+        topdown_path.parent.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(
+            str(camera_path), image, [cv2.IMWRITE_JPEG_QUALITY, 92]
+        ):
+            raise RuntimeError("failed to write navigation camera image")
+        if not cv2.imwrite(str(topdown_path), topdown):
+            raise RuntimeError("failed to write navigation top-down image")
+
+        captured_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        robot_pose = dict(metadata["robot_pose"])
+        robot_pose["yaw_deg"] = float(yaw_deg)
+        metadata["robot_pose"] = robot_pose
+        metadata["snapshot_sequence"] = sequence
+        range_m = float(metadata.get("range_m", 5.0))
+        metadata["snapshot"] = {
+            "sequence": sequence,
+            "captured_at": captured_at,
+            "robot_pose": robot_pose,
+            "pose_available": True,
+            "map_frame": metadata.get("frame"),
+            "map_range_m": [2.0 * range_m, 2.0 * range_m],
+            "map_orientation": metadata.get("map_orientation", "world_fixed"),
+            "map_origin_world_xyz_m": metadata.get("map_origin_world_xyz_m"),
+            "camera_image": str(camera_path.resolve()),
+            "clean_map_image": str(topdown_path.resolve()),
+        }
+        temporary_path = metadata_path.with_name(metadata_path.name + ".tmp")
+        temporary_path.write_text(
+            json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+        )
+        os.replace(temporary_path, metadata_path)
+        return camera_path, topdown_path, metadata
 
     def camera_decision_to_result(
         self,
@@ -2689,6 +2709,12 @@ class VlmPixelShadow(Node):
             position, rotation, yaw = self.latest_odom_pose
             header = self.latest_image_header
         snapshot = self.lidar_cloud_snapshot(Time.from_msg(header.stamp), clouds)
+        topdown, metadata = self.render_local_topdown(
+            snapshot, position, rotation, yaw
+        )
+        return topdown, metadata, header
+
+    def render_local_topdown(self, snapshot, position, rotation, yaw_deg):
         tools_dir = str(LOCAL_WS / "debug" / "tools")
         if tools_dir not in sys.path:
             sys.path.insert(0, tools_dir)
@@ -2706,7 +2732,7 @@ class VlmPixelShadow(Node):
             metadata = render_green_points_topdown(
                 snapshot["points_world"] - imu_origin, None, None,
                 5.0, 1.20, 0.01, png, geometry, radius, offset, resolution,
-                map_heading_rad=math.radians(yaw),
+                map_heading_rad=math.radians(yaw_deg),
             )
             full_map = cv2.imdecode(np.frombuffer(png.getvalue(), np.uint8), cv2.IMREAD_COLOR)
         left, top, right, bottom = metadata["map_panel_box"]
@@ -2715,10 +2741,11 @@ class VlmPixelShadow(Node):
             map_origin_world_xyz_m=imu_origin.tolist(),
             robot_pose={
                 "x": float(position[0]), "y": float(position[1]), "z": float(position[2]),
-                "yaw_rad": math.radians(yaw),
+                "yaw_rad": math.radians(yaw_deg),
+                "yaw_deg": float(yaw_deg),
             },
         )
-        return full_map[top:bottom, left:right], metadata, header
+        return full_map[top:bottom, left:right], metadata
 
     def query_inspection(self, topdown, navigation_metadata, cancel_event):
         with self.lock:
@@ -3437,12 +3464,6 @@ def main():
         "--query-image-path", default="/tmp/vlm_pixel_query.jpg"
     )
     parser.add_argument(
-        "--navigation-snapshot-script",
-        default=str(
-            LOCAL_WS / "debug/tools/capture_vlm_navigation_snapshot.sh"
-        ),
-    )
-    parser.add_argument(
         "--navigation-camera-image",
         default=str(
             LOCAL_WS / "debug/pointcloud_views/front_camera_current.jpg"
@@ -3486,11 +3507,6 @@ def main():
     )
     parser.add_argument(
         "--stream-topic", default="/vlm_pixel_shadow/stream"
-    )
-    parser.add_argument(
-        "--navigation-snapshot-timeout",
-        type=float,
-        default=60.0,
     )
     parser.add_argument(
         "--api-url",

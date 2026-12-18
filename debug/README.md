@@ -14,14 +14,13 @@ debug/
 Normal stack startup, stopping, control, networking, and ROS services remain in
 `tools/`. Do not move those runtime entry points here.
 
-The VLM snapshot flow renders the live five-second point-cloud window on demand.
-No image sequence is written continuously.
+The VLM snapshot flow renders the workstation's local five-second point-cloud
+window on demand. No rolling renderer runs on Go2 and no image sequence is
+written continuously.
 
 Typical commands:
 
 ```bash
-./debug/tools/capture_vlm_navigation_snapshot.sh
-./debug/tools/start_rolling_topdown.sh
 python3 debug/tools/calibrate_world_alignment.py
 python3 debug/tools/calibrate_l1_to_mid360.py
 ```
