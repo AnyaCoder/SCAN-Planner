@@ -21,7 +21,7 @@ import zlib
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
-from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import deserialize_message, serialize_message
@@ -38,11 +38,6 @@ from std_msgs.msg import Bool, Float32, String
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker
 
-try:
-    from unitree_go.msg import LowState
-except ImportError:
-    LowState = None
-
 
 MAGIC = b"SCWB"
 VERSION = 3
@@ -53,7 +48,6 @@ CLOCK_PROBE = "__scan_wifi_clock_probe__"
 CLOCK_ACK = "__scan_wifi_clock_ack__"
 CLOCK_APPLY = "__scan_wifi_clock_apply__"
 ENABLE_COMPRESSION = False
-BATTERY_TOPIC = "/go2/battery_percent"
 
 
 class Topic:
@@ -75,14 +69,6 @@ UPLINK = [
     Topic("/tf_static", "tf2_msgs/msg/TFMessage", TFMessage, "latched"),
     Topic("/LIO/odom_vehicle", "nav_msgs/msg/Odometry", Odometry, "sensor"),
     Topic("/go2/imu_yaw", "std_msgs/msg/Float32", Float32, "sensor", 0.02),
-    Topic("/gnss", "std_msgs/msg/String", String, "sensor", 0.10),
-    Topic(
-        BATTERY_TOPIC,
-        "std_msgs/msg/Float32",
-        Float32,
-        "sensor",
-        1.0,
-    ),
     Topic("/LIO/odom_imu", "nav_msgs/msg/Odometry", Odometry, "sensor"),
     Topic(
         "/LIO/relocalized/odom_vehicle",
@@ -182,21 +168,6 @@ def encode_frame(topic, type_name, payload, compress=False):
     )
 
 
-def encode_item(item):
-    if len(item) == 5:
-        return item
-    if len(item) != 4:
-        raise ValueError("bridge item must contain 4 or 5 fields")
-    topic, type_name, payload, compress = item
-    return (
-        topic,
-        type_name,
-        payload,
-        compress,
-        encode_frame(topic, type_name, payload, compress),
-    )
-
-
 def recv_exact(sock, size, deadline=None):
     chunks = []
     remaining = size
@@ -282,7 +253,7 @@ class ClientSession:
             if item is None:
                 continue
             try:
-                self.conn.sendall(item[4])
+                self.conn.sendall(encode_frame(*item))
                 self.sent += 1
             except (BrokenPipeError, ConnectionResetError, OSError):
                 break
@@ -298,38 +269,22 @@ class ClientSession:
 class FrameStore:
     SNAPSHOT_MAX_AGE = 2.0
 
-    def __init__(self, on_clients_changed=None):
+    def __init__(self):
         self._lock = threading.Lock()
         self._latest = collections.OrderedDict()
         self._sessions = set()
-        self._on_clients_changed = on_clients_changed
 
     def wants(self, topic):
         with self._lock:
             return any(session.accepts(topic) for session in self._sessions)
 
-    def requested_topics(self):
-        with self._lock:
-            if not self._sessions:
-                return set()
-            if any(session.subscriptions is None for session in self._sessions):
-                return None
-            requested = set()
-            for session in self._sessions:
-                requested.update(session.subscriptions)
-            return requested
-
     def add_client(self, session):
         with self._lock:
             self._sessions.add(session)
-        if self._on_clients_changed is not None:
-            self._on_clients_changed()
 
     def remove_client(self, session):
         with self._lock:
             self._sessions.discard(session)
-        if self._on_clients_changed is not None:
-            self._on_clients_changed()
 
     def snapshot(self, session):
         now = time.monotonic()
@@ -343,7 +298,6 @@ class FrameStore:
         ]
 
     def push(self, item, persistent=False, key=None):
-        item = encode_item(item)
         if key is None:
             key = item[0]
         with self._lock:
@@ -379,9 +333,7 @@ def clock_ack_value(payload):
     return float(data["time"]), {str(topic) for topic in topics}
 
 
-def negotiate_session(conn):
-    # The probe/ack frame names are kept for wire compatibility; timestamps
-    # themselves are forwarded unchanged from Go2.
+def synchronize_clock(conn):
     probe_sent = time.time()
     conn.sendall(clock_frame(CLOCK_PROBE, probe_sent))
     frame = recv_frame(conn, time.monotonic() + 5.0)
@@ -398,132 +350,41 @@ def negotiate_session(conn):
 class ServerNode(Node):
     def __init__(self):
         super().__init__("scan_wifi_state_server")
-        self._uplink_specs = {topic.name: topic for topic in UPLINK}
-        self._uplink_subscriptions = {}
-        self._lowstate_subscription = None
-        self._subscription_dirty = threading.Event()
-        self.store = FrameStore(
-            on_clients_changed=self._subscription_dirty.set
-        )
+        self.store = FrameStore()
         self.last_emit = {}
-        self.last_battery_publish = 0.0
-        self.battery_logged = False
-        self.battery_spec = self._uplink_specs[BATTERY_TOPIC]
         self._downlink_lock = threading.Lock()
         self.downlink = {topic.name: topic for topic in DOWNLINK}
         self.downlink_publishers = {
             topic.name: self.create_publisher(topic.message_cls, topic.name, make_qos("reliable"))
             for topic in DOWNLINK
         }
-        self._subscription_timer = self.create_timer(
-            0.1, self.update_subscriptions
-        )
-        self.get_logger().info(
-            "SCAN Wi-Fi state server ready (on-demand uplink subscriptions)"
-        )
 
-    def create_uplink_subscription(self, spec):
-        return self.create_subscription(
-            spec.message_cls,
-            spec.name,
-            lambda msg, item=spec: self.on_uplink(item, msg),
-            make_qos(spec.profile),
-            callback_group=ReentrantCallbackGroup(),
-            raw=spec.message_cls is not Marker,
-        )
-
-    def update_subscriptions(self):
-        if not self._subscription_dirty.is_set():
-            return
-        self._subscription_dirty.clear()
-        requested = self.store.requested_topics()
-        if requested is None:
-            wanted = set(self._uplink_specs)
-        else:
-            wanted = requested & set(self._uplink_specs)
-        ordinary = wanted - {BATTERY_TOPIC}
-
-        for name, subscription in list(
-            self._uplink_subscriptions.items()
-        ):
-            if name not in ordinary:
-                self.destroy_subscription(
-                    self._uplink_subscriptions.pop(name)
-                )
-        for name in ordinary:
-            if name not in self._uplink_subscriptions:
-                self._uplink_subscriptions[name] = (
-                    self.create_uplink_subscription(self._uplink_specs[name])
-                )
-
-        want_battery = BATTERY_TOPIC in wanted
-        if want_battery and LowState is not None and self._lowstate_subscription is None:
-            self._lowstate_subscription = self.create_subscription(
-                LowState,
-                "/lowstate",
-                self.on_low_state,
-                make_qos("sensor"),
-                callback_group=ReentrantCallbackGroup(),
+        for topic in UPLINK:
+            group = ReentrantCallbackGroup()
+            self.create_subscription(
+                topic.message_cls,
+                topic.name,
+                lambda msg, spec=topic: self.on_uplink(spec, msg),
+                make_qos(topic.profile),
+                callback_group=group,
             )
-        elif (
-            (not want_battery or LowState is None)
-            and self._lowstate_subscription is not None
-        ):
-            self.destroy_subscription(self._lowstate_subscription)
-            self._lowstate_subscription = None
-        if want_battery and LowState is None and not self.battery_logged:
-            self.battery_logged = True
-            self.get_logger().warning(
-                "unitree_go LowState is unavailable; battery reporting disabled"
-            )
-
-        self.get_logger().info(
-            "Wi-Fi uplink subscriptions: %d topics%s"
-            % (
-                len(self._uplink_subscriptions),
-                ", battery" if self._lowstate_subscription is not None else "",
-            )
-        )
-
-    def on_low_state(self, msg):
-        now = time.monotonic()
-        if now - self.last_battery_publish < 0.5:
-            return
-        self.last_battery_publish = now
-        battery = Float32()
-        battery.data = float(max(0, min(100, msg.bms_state.soc)))
-        self.on_uplink(self.battery_spec, battery)
-        if not self.battery_logged:
-            self.battery_logged = True
-            self.get_logger().info(
-                "Go2 battery state ready: SOC=%.0f%%, voltage=%.2f V"
-                % (battery.data, msg.power_v)
-            )
+        self.get_logger().info("SCAN Wi-Fi state server ready")
 
     def on_uplink(self, spec, msg):
         persistent = spec.profile == "latched"
         if not persistent and not self.store.wants(spec.name):
             return
         # A Marker topic can contain multiple independent objects per update.
-        if isinstance(msg, Marker):
-            key = (spec.name, msg.ns, msg.id)
-        else:
-            key = spec.name
+        key = (spec.name, msg.ns, msg.id) if isinstance(msg, Marker) else spec.name
         now = time.monotonic()
         if spec.interval > 0.0 and now - self.last_emit.get(key, 0.0) < spec.interval:
             return
         self.last_emit[key] = now
         try:
-            if isinstance(msg, bytes):
-                payload = msg
-            elif isinstance(msg, (bytearray, memoryview)):
-                payload = bytes(msg)
-            else:
-                payload = serialize_message(msg)
             item = (
                 spec.name,
                 spec.type_name,
-                payload,
+                serialize_message(msg),
                 spec.compress,
             )
             self.store.push(item, persistent, key)
@@ -550,9 +411,9 @@ def serve_connection(conn, peer, node):
     conn.settimeout(10.0)
     node.get_logger().info("Wi-Fi client connected: %s" % (peer,))
     try:
-        subscriptions = negotiate_session(conn)
+        subscriptions = synchronize_clock(conn)
     except Exception:
-        node.get_logger().warning("Wi-Fi session negotiation failed: %s" % traceback.format_exc())
+        node.get_logger().warning("Wi-Fi clock sync failed: %s" % traceback.format_exc())
         conn.close()
         return
 
@@ -576,7 +437,7 @@ def serve_connection(conn, peer, node):
     )
     try:
         for item in node.store.snapshot(session):
-            conn.sendall(item[4])
+            conn.sendall(encode_frame(*item))
             session.sent += 1
     except (BrokenPipeError, ConnectionResetError, OSError):
         conn.close()
@@ -616,10 +477,7 @@ def serve_connection(conn, peer, node):
 def run_server(args):
     rclpy.init()
     node = ServerNode()
-    # Subscription set changes must be serialized with callback execution in
-    # Foxy; destroying a handle from another executor thread can invalidate a
-    # wait-set entry mid-take.
-    executor = SingleThreadedExecutor()
+    executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
     spin_thread.start()
@@ -668,15 +526,6 @@ class ClientNode(Node):
         self._connection_lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._topic_publishers = {}
-        for topic in UPLINK:
-            qos = output_qos(topic.profile)
-            if topic.message_cls is Marker:
-                qos.depth = 10
-            self._topic_publishers[topic.name] = self.create_publisher(
-                topic.message_cls,
-                topic.name,
-                qos,
-            )
         for topic in DOWNLINK:
             group = ReentrantCallbackGroup()
             self.create_subscription(
@@ -822,6 +671,8 @@ def main():
         "--host", default=os.environ.get("GO2_WIFI_HOST", "192.168.76.1")
     )
     parser.add_argument("--port", type=int, default=9000)
+    # Accept legacy launch commands without restoring their single-IP restriction.
+    parser.add_argument("--allow-client", default="", help=argparse.SUPPRESS)
     parser.add_argument(
         "--topics",
         default="",

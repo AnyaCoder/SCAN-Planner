@@ -4,7 +4,7 @@ import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
-from rclpy.serialization import deserialize_message, serialize_message
+from rclpy.serialization import deserialize_message
 from std_msgs.msg import String
 from visualization_msgs.msg import Marker
 
@@ -85,12 +85,7 @@ def test_slow_client_and_disconnect_do_not_interrupt_other_clients():
     for value in (b"first", b"second"):
         store.push(frame(value))
         assert fast.pop(0)[2] == value
-    slow_frame = slow.pop(0)
-    assert slow_frame[2] == b"second"
-    store.push(frame(b"third"))
-    fast_frame = fast.pop(0)
-    slow_frame = slow.pop(0)
-    assert fast_frame[4] is slow_frame[4]
+    assert slow.pop(0)[2] == b"second"
     assert slow.pop(0) is None
     assert pose_only.pop(0) is None
 
@@ -100,34 +95,3 @@ def test_slow_client_and_disconnect_do_not_interrupt_other_clients():
     assert fast.pop(0) is None
     assert slow.pop(0)[2] == b"after_disconnect"
     assert store.wants("/LIO/clouds_lidar")
-
-
-def test_requested_topics_only_include_connected_clients():
-    store = bridge.FrameStore()
-    assert store.requested_topics() == set()
-
-    pose = bridge.ClientSession(None, "pose", {"/tf"})
-    cloud = bridge.ClientSession(None, "cloud", {"/LIO/clouds_lidar"})
-    all_topics = bridge.ClientSession(None, "all", None)
-    store.add_client(pose)
-    store.add_client(cloud)
-    assert store.requested_topics() == {"/tf", "/LIO/clouds_lidar"}
-
-    store.add_client(all_topics)
-    assert store.requested_topics() is None
-    store.remove_client(all_topics)
-    assert store.requested_topics() == {"/tf", "/LIO/clouds_lidar"}
-
-    store.remove_client(pose)
-    store.remove_client(cloud)
-    assert store.requested_topics() == set()
-
-
-def test_raw_serialized_messages_are_forwarded_without_reserialization():
-    topic = bridge.Topic("/status", "std_msgs/msg/String", String)
-    server, session = make_server(topic)
-    raw = serialize_message(String(data="raw"))
-    bridge.ServerNode.on_uplink(server, topic, raw)
-    frame = session.pop(0)
-    assert frame[2] is raw
-    assert deserialize_message(frame[2], String).data == "raw"
