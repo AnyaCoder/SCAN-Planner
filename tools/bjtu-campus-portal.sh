@@ -1,41 +1,97 @@
 #!/usr/bin/env bash
-set -u
+# Runs on Go2. Re-authenticates the campus network only when the portal session
+# is offline. Credentials stay in a local mode-0600 file and are never printed.
+set -Eeuo pipefail
 
-CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/bjtu-campus-portal.conf"
-PORTAL_URL="http://10.10.43.3/drcom/login"
+CONFIG_FILE=${BJTU_CAMPUS_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/bjtu-campus-portal.conf}
+INTERFACE=${BJTU_CAMPUS_INTERFACE:-wlan1}
+CHECK_URL=${BJTU_CAMPUS_CHECK_URL:-http://connectivitycheck.gstatic.com/generate_204}
+PORTAL_URL=${BJTU_CAMPUS_PORTAL_URL:-http://login.bjtu.edu.cn/drcom/login}
+FORCE_LOGIN=0
+CHECK_ONLY=0
 
-setup_credentials() {
-  local account password temp_file
+case "${1:-}" in
+  --force)
+    FORCE_LOGIN=1
+    ;;
+  --check)
+    CHECK_ONLY=1
+    ;;
+  "")
+    ;;
+  *)
+    printf '用法: %s [--check|--force]\n' "$0" >&2
+    exit 2
+    ;;
+esac
 
-  mkdir -p "$(dirname "$CONFIG_FILE")"
-  umask 077
-
-  read -r -p "校园网账号: " account
-  read -r -s -p "校园网密码: " password
-  printf '\n'
-
-  if [[ -z "$account" || -z "$password" ]]; then
-    printf '账号或密码为空，配置未修改。\n' >&2
-    return 1
-  fi
-
-  temp_file="$(mktemp "${CONFIG_FILE}.XXXXXX")" || return 1
-  if ! printf '%s\n%s\n' "$account" "$password" >"$temp_file"; then
-    unlink "$temp_file"
-    return 1
-  fi
-  chmod 600 "$temp_file"
-  mv "$temp_file" "$CONFIG_FILE"
-  printf '凭据已保存到 %s（仅当前用户可读）。\n' "$CONFIG_FILE"
+die() {
+  printf '校园网自动认证: %s\n' "$*" >&2
+  exit 1
 }
 
-if [[ "${1:-}" == "--setup" ]]; then
-  setup_credentials || exit 1
+IP_BIN=/usr/sbin/ip
+[[ -x "$IP_BIN" ]] || IP_BIN=$(command -v ip || true)
+[[ -n "$IP_BIN" ]] || die "找不到 ip 命令"
+
+for _ in {1..30}; do
+  if "$IP_BIN" -4 -o addr show dev "$INTERFACE" 2>/dev/null | grep -q 'inet '; then
+    break
+  fi
+  sleep 2
+done
+"$IP_BIN" -4 -o addr show dev "$INTERFACE" 2>/dev/null | grep -q 'inet ' || \
+  die "$INTERFACE 未获取 IPv4 地址"
+
+CURL_OPTIONS=(
+  --interface "$INTERFACE"
+  --noproxy "*"
+  --silent
+  --show-error
+  --connect-timeout 5
+  --max-time 12
+)
+
+# 0 = authenticated, 1 = unauthenticated portal advertises its login page,
+# 2 = network unavailable or an unexpected response.
+probe_network() {
+  local output code body
+  if ! output=$(curl "${CURL_OPTIONS[@]}" \
+    -w $'\n%{http_code}' "$CHECK_URL" 2>/dev/null); then
+    return 2
+  fi
+  code=${output##*$'\n'}
+  body=${output%$'\n'*}
+  if [[ "$code" == "204" ]]; then
+    return 0
+  fi
+  if [[ "$code" == "200" ]] &&
+    [[ "$body" == *"login.bjtu.edu.cn"* ||
+       "$body" == *"Authentication is required"* ]]; then
+    return 1
+  fi
+  return 2
+}
+
+probe_state=0
+probe_network || probe_state=$?
+if (( probe_state == 0 && FORCE_LOGIN == 0 )); then
+  printf '校园网已在线\n'
+  exit 0
+fi
+if (( CHECK_ONLY == 1 )); then
+  if (( probe_state == 1 )); then
+    printf '校园网未认证\n'
+    exit 1
+  fi
+  die "无法识别校园网门户状态，请检查 $INTERFACE 和网关"
+fi
+if (( probe_state == 2 )); then
+  die "无法识别校园网门户状态，请检查 $INTERFACE 和网关"
 fi
 
 if [[ ! -r "$CONFIG_FILE" ]]; then
-  printf '未找到校园网凭据文件 %s，跳过自动登录。\n' "$CONFIG_FILE" >&2
-  exit 0
+  die "缺少凭据文件 $CONFIG_FILE；请在 Go2 中写入两行账号和密码，并执行 chmod 600 $CONFIG_FILE"
 fi
 
 {
@@ -43,44 +99,83 @@ fi
   IFS= read -r BJTU_PASS || true
 } <"$CONFIG_FILE"
 
-if [[ -z "${BJTU_USER:-}" || -z "${BJTU_PASS:-}" ]]; then
-  printf '校园网凭据为空，跳过自动登录。\n' >&2
+[[ -n "${BJTU_USER:-}" && -n "${BJTU_PASS:-}" ]] || \
+  die "凭据文件为空；请在 $CONFIG_FILE 中写入两行账号和密码"
+
+timestamp=$(date +%s%3N)
+callback="dr${timestamp}"
+
+# Match the browser's Dr.COM JSONP request. The password is supplied through
+# stdin to curl, so it does not appear in the process argument list.
+if ! login_response=$(
+  printf '%s' "$BJTU_PASS" |
+    curl "${CURL_OPTIONS[@]}" -G \
+        --data-urlencode "callback=$callback" \
+        --data-urlencode "DDDDD=$BJTU_USER" \
+        --data-urlencode "upass@-" \
+        --data-urlencode "0MKKey=123456" \
+        --data-urlencode "R1=0" \
+        --data-urlencode "R2=0" \
+        --data-urlencode "R3=0" \
+        --data-urlencode "R6=0" \
+        --data-urlencode "para=00" \
+        --data-urlencode "v6ip=" \
+        --data-urlencode "terminal_type=1" \
+        --data-urlencode "lang=zh-cn" \
+        --data-urlencode "jsVersion=4.X" \
+        --data-urlencode "v=1" \
+        --data-urlencode "_=$timestamp" \
+        "$PORTAL_URL"
+); then
+  die "登录请求失败，请检查校园网链路"
+fi
+
+read -r login_outcome < <(
+  printf '%s' "$login_response" | /usr/bin/python3 -c '
+import json
+import re
+import sys
+
+raw = sys.stdin.read()
+match = re.search(r"\((\{.*\})\)\s*;?\s*$", raw, re.S)
+candidate = match.group(1) if match else raw
+try:
+    payload = json.loads(candidate)
+except Exception:
+    print("invalid")
+    raise SystemExit
+
+result = str(payload.get("result", "")).lower()
+message = str(payload.get("msga", "")).lower()
+ret_code = str(payload.get("ret_code", ""))
+if result in {"1", "ok"}:
+    print("success")
+elif message == "clientip online" or ret_code == "2":
+    print("online")
+else:
+    print("failed")
+'
+)
+
+if [[ "$login_outcome" == "online" ]] && (( probe_state == 0 )); then
+  printf '校园网凭据有效，当前已在线\n'
   exit 0
 fi
+if [[ "$login_outcome" == "invalid" ]]; then
+  die "门户返回了无法识别的结果"
+fi
+if [[ "$login_outcome" == "failed" ]]; then
+  die "认证被拒；请更新 $CONFIG_FILE 中的账号和密码"
+fi
 
-for ((attempt = 1; attempt <= 90; attempt++)); do
-  if /usr/sbin/ip -4 -o addr show dev wlan1 2>/dev/null | grep -q 'inet '; then
-    break
+for _ in {1..8}; do
+  sleep 1
+  probe_state=0
+  probe_network || probe_state=$?
+  if (( probe_state == 0 )); then
+    printf '校园网自动认证成功\n'
+    exit 0
   fi
-  sleep 2
 done
 
-if ! /usr/sbin/ip -4 -o addr show dev wlan1 2>/dev/null | grep -q 'inet '; then
-  printf '等待 wlan1 获取 IPv4 地址超时。\n' >&2
-  exit 1
-fi
-
-timestamp="$(date +%s%3N)"
-if ! printf '%s' "$BJTU_PASS" | curl --noproxy '*' --silent --show-error --fail \
-  --connect-timeout 5 --max-time 15 \
-  --data-urlencode "callback=dr${timestamp}" \
-  --data-urlencode "DDDDD=${BJTU_USER}" \
-  --data-urlencode 'upass@-' \
-  --data-urlencode "0MKKey=123456" \
-  --data-urlencode "R1=0" \
-  --data-urlencode "R2=0" \
-  --data-urlencode "R3=0" \
-  --data-urlencode "R6=0" \
-  --data-urlencode "para=00" \
-  --data-urlencode "v6ip=" \
-  --data-urlencode "terminal_type=1" \
-  --data-urlencode "lang=zh-cn" \
-  --data-urlencode "jsVersion=4.X" \
-  --data-urlencode "v=1" \
-  --data-urlencode "_=${timestamp}" \
-  "$PORTAL_URL" >/dev/null; then
-  printf '校园网门户登录请求失败。\n' >&2
-  exit 1
-fi
-
-printf '校园网门户登录请求已发送。\n'
+die "登录请求已发送，但网络仍未恢复"
