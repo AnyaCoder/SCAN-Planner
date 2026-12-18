@@ -31,34 +31,20 @@ def marker(marker_id, namespace="self_inflation", x=0.0):
     return msg
 
 
-def test_front_and_rear_survive_throttling_queue_and_snapshot():
-    topic = next(t for t in bridge.UPLINK if t.name == "/self_inflation")
-    server, session = make_server(topic)
-    for msg in [marker(0), marker(1), marker(0, x=9.0)]:
-        bridge.ServerNode.on_uplink(server, topic, msg)
-
-    frames = [session.pop(0), session.pop(0)]
-    received = [deserialize_message(frame[2], Marker) for frame in frames]
-    assert {m.id for m in received} == {0, 1}
-    assert all(m.pose.position.x == 0.0 for m in received)
-    assert session.pop(0) is None
-    cached = [deserialize_message(frame[2], Marker) for frame in server.store.snapshot(session)]
-    assert {m.id for m in cached} == {0, 1}
-
-
-def test_queue_replaces_only_the_same_marker_identity():
+def test_marker_topics_keep_only_the_latest_message():
     topic = bridge.Topic("/markers", "visualization_msgs/msg/Marker", Marker)
     server, session = make_server(topic)
     for msg in [marker(0, x=1.0), marker(1), marker(0, x=2.0), marker(0, "other")]:
         bridge.ServerNode.on_uplink(server, topic, msg)
-    frames = [session.pop(0) for _ in range(3)]
-    received = [deserialize_message(frame[2], Marker) for frame in frames]
-    assert {(m.ns, m.id): m.pose.position.x for m in received} == {
-        ("self_inflation", 0): 2.0,
-        ("self_inflation", 1): 0.0,
-        ("other", 0): 0.0,
-    }
+    frame = session.pop(0)
+    received = deserialize_message(frame[2], Marker)
+    assert (received.ns, received.id, received.pose.position.x) == (
+        "other",
+        0,
+        0.0,
+    )
     assert session.pop(0) is None
+    assert len(server.store.snapshot(session)) == 1
 
 
 def test_non_marker_topics_still_keep_only_latest_message():

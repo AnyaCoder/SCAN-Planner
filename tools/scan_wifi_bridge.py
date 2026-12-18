@@ -112,7 +112,7 @@ UPLINK = [
     ),
     Topic("/grid_map/sliding_map_bbox", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/goal_point", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
-    Topic("/self_inflation", "visualization_msgs/msg/Marker", Marker, "reliable", 0.10),
+    Topic("/self_inflation", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/global_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/optimal_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/quad_0/path", "nav_msgs/msg/Path", Path, "reliable", 0.20),
@@ -232,17 +232,15 @@ class ClientSession:
     def accepts(self, topic):
         return self.subscriptions is None or topic in self.subscriptions
 
-    def offer(self, item, key=None):
+    def offer(self, item):
         topic = item[0]
         if not self.accepts(topic):
             return
-        if key is None:
-            key = topic
         with self._condition:
             if self.stop_event.is_set():
                 return
-            self._pending[key] = item
-            self._pending.move_to_end(key)
+            self._pending[topic] = item
+            self._pending.move_to_end(topic)
             self._condition.notify()
 
     def pop(self, timeout):
@@ -311,15 +309,14 @@ class FrameStore:
             and (persistent or now - timestamp <= self.SNAPSHOT_MAX_AGE)
         ]
 
-    def push(self, item, persistent=False, key=None):
-        if key is None:
-            key = item[0]
+    def push(self, item, persistent=False):
+        topic = item[0]
         with self._lock:
-            self._latest[key] = (time.monotonic(), item, persistent)
-            self._latest.move_to_end(key)
+            self._latest[topic] = (time.monotonic(), item, persistent)
+            self._latest.move_to_end(topic)
             sessions = tuple(self._sessions)
         for session in sessions:
-            session.offer(item, key)
+            session.offer(item)
 
 
 def clock_frame(topic, value):
@@ -425,12 +422,10 @@ class ServerNode(Node):
         persistent = spec.profile == "latched"
         if not persistent and not self.store.wants(spec.name):
             return
-        # A Marker topic can contain multiple independent objects per update.
-        key = (spec.name, msg.ns, msg.id) if isinstance(msg, Marker) else spec.name
         now = time.monotonic()
-        if spec.interval > 0.0 and now - self.last_emit.get(key, 0.0) < spec.interval:
+        if spec.interval > 0.0 and now - self.last_emit.get(spec.name, 0.0) < spec.interval:
             return
-        self.last_emit[key] = now
+        self.last_emit[spec.name] = now
         try:
             if isinstance(msg, (bytes, bytearray, memoryview)):
                 payload = bytes(msg)
@@ -446,7 +441,7 @@ class ServerNode(Node):
                 payload,
                 spec.compress,
             )
-            self.store.push(item, persistent, key)
+            self.store.push(item, persistent)
         except Exception:
             self.get_logger().error("serialize failed for %s\n%s" % (spec.name, traceback.format_exc()))
 
@@ -459,7 +454,8 @@ class ServerNode(Node):
             message = deserialize_message(payload, spec.message_cls)
             with self._downlink_lock:
                 self.downlink_publishers[topic].publish(message)
-            self.get_logger().info("downlink %s -> dog graph" % topic)
+            if topic != "/cmd_vel":
+                self.get_logger().info("downlink %s -> dog graph" % topic)
         except Exception:
             self.get_logger().error("downlink failed for %s\n%s" % (topic, traceback.format_exc()))
 
@@ -688,7 +684,8 @@ class ClientNode(Node):
             try:
                 with self._send_lock:
                     conn.sendall(frame)
-                self.get_logger().info("downlink %s -> Go2" % spec.name)
+                if spec.name != "/cmd_vel":
+                    self.get_logger().info("downlink %s -> Go2" % spec.name)
             except OSError as exc:
                 self.get_logger().error("send %s failed: %s" % (spec.name, exc))
 
