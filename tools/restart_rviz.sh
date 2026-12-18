@@ -33,7 +33,7 @@ start_bridge() {
 wait_bridge_connected() {
   local deadline=$((SECONDS + 20))
   while (( SECONDS < deadline )); do
-    if [[ -f "$BRIDGE_LOG" ]] && grep -Eq 'Wi-Fi (clock offset|timestamps:)' "$BRIDGE_LOG"; then
+    if [[ -f "$BRIDGE_LOG" ]] && grep -Fq 'Wi-Fi timestamps:' "$BRIDGE_LOG"; then
       return 0
     fi
     sleep 1
