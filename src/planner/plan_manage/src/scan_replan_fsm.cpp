@@ -51,6 +51,25 @@ namespace
     }
     return escaped.str();
   }
+
+  constexpr double kLoopDetectionWindowSec = 12.0;
+  constexpr double kLoopDetectionSampleSec = 0.2;
+  constexpr double kLoopDetectionMinPathM = 0.75;
+  constexpr double kLoopDetectionMaxProgressM = 0.10;
+  constexpr double kLoopDetectionProgressResetM = 0.10;
+  constexpr double kLoopDetectionMaxProgressRatio = 0.15;
+  constexpr double kLoopDetectionMaxRadiusM = 0.55;
+  constexpr double kLoopDetectionMaxDisplacementRatio = 0.35;
+  constexpr double kLoopDetectionMinTurnRad = 4.1887902047863905; // 240 degrees
+  constexpr double kLoopDetectionMinWinding = 0.75;
+  constexpr int kLoopDetectionMinReversals = 2;
+  constexpr double kLoopDetectionHoldSec = 2.0;
+  constexpr double kLoopDetectionGoalToleranceM = 0.45;
+
+  std::string goalIdFromStamp(const builtin_interfaces::msg::Time &stamp)
+  {
+    return std::to_string(stamp.sec) + ":" + std::to_string(stamp.nanosec);
+  }
 } // namespace
 
 namespace scan_planner
@@ -208,30 +227,50 @@ namespace scan_planner
     if (!msg)
       return;
 
+    const std::string goal_id = goalIdFromStamp(msg->header.stamp);
     if (mission_goal_)
-      return;
-
-    const auto &stamp = msg->header.stamp;
-    if (mission && (navi_mode_ != MANUAL_TARGET || have_target_ ||
-        (exec_state_ != INIT && exec_state_ != WAIT_TARGET)))
     {
-      const auto previous_id = navigation_goal_id_;
-      navigation_goal_id_ = std::to_string(stamp.sec) + ":" + std::to_string(stamp.nanosec);
-      publishNavigationStatus("plan_rejected", "SCAN is already executing a goal");
-      navigation_goal_id_ = previous_id;
+      if (mission)
+      {
+        publishNavigationStatus(
+            "plan_rejected", "SCAN mission is already active", goal_id);
+        return;
+      }
+      cancelMissionGoal("Superseded by a manual goal");
+    }
+
+    if (mission &&
+        (navi_mode_ != MANUAL_TARGET || have_target_ ||
+         (exec_state_ != INIT && exec_state_ != WAIT_TARGET)))
+    {
+      publishNavigationStatus(
+          "plan_rejected", "SCAN is already executing a goal", goal_id);
       return;
     }
-    navigation_goal_id_ = std::to_string(stamp.sec) + ":" + std::to_string(stamp.nanosec);
-    navigation_requested_xy_ << msg->pose.position.x, msg->pose.position.y;
     if (!have_odom_)
     {
       RCLCPP_WARN(node_->get_logger(), "Ignore RViz goal before receiving initial body pose");
-      publishNavigationStatus("plan_rejected", "No initial body pose");
-      navigation_goal_id_.clear();
+      if (mission)
+        publishNavigationStatus(
+            "plan_rejected", "No initial body pose", goal_id);
       return;
     }
 
     mission_goal_ = mission;
+    if (mission)
+    {
+      navigation_goal_id_ = goal_id;
+      navigation_requested_xy_ << msg->pose.position.x, msg->pose.position.y;
+      resetMissionLoopMonitor();
+      mission_loop_progress_reference_ =
+          (navigation_requested_xy_ - odom_pos_.head<2>()).norm();
+    }
+    else
+    {
+      navigation_goal_id_.clear();
+      navigation_requested_xy_.setZero();
+      resetMissionLoopMonitor();
+    }
 
     auto goal = *msg;
     goal.pose.position.z = odom_pos_(2);
@@ -282,9 +321,10 @@ namespace scan_planner
       end_vel_.setZero();
       have_target_ = true;
       have_new_target_ = true;
-      publishNavigationStatus(
-          "goal_accepted",
-          "SCAN accepted a collision-adjusted trajectory to the target");
+      if (mission_goal_)
+        publishNavigationStatus(
+            "goal_accepted",
+            "SCAN accepted a collision-adjusted trajectory to the target");
 
       /*** FSM ***/
       if (exec_state_ == WAIT_TARGET)
@@ -297,11 +337,16 @@ namespace scan_planner
     }
     else
     {
-      publishNavigationStatus(
-          "plan_rejected",
-          "Unable to generate a collision-free global trajectory");
+      if (mission_goal_)
+      {
+        publishNavigationStatus(
+            "plan_rejected",
+            "Unable to generate a collision-free global trajectory");
+      }
       mission_goal_ = false;
       navigation_goal_id_.clear();
+      navigation_requested_xy_.setZero();
+      resetMissionLoopMonitor();
       RCLCPP_ERROR(node_->get_logger(), "Unable to generate global trajectory");
     }
   }
@@ -618,13 +663,6 @@ namespace scan_planner
 
     int pre_s = int(exec_state_);
     exec_state_ = new_state;
-    if (new_state == FSM_EXEC_STATE::EMERGENCY_STOP &&
-        pre_s != int(FSM_EXEC_STATE::EMERGENCY_STOP))
-    {
-      publishNavigationStatus(
-          "emergency_stop",
-          "SCAN entered emergency stop");
-    }
     cout << "[" + pos_call + "]: from " + fsmStateName(pre_s) + " to " +
                 fsmStateName(int(new_state))
          << endl;
@@ -856,6 +894,9 @@ namespace scan_planner
             publishNavigationStatus("plan_failed", "SCAN stopped and released the goal");
             navigation_goal_id_.clear();
             mission_goal_ = false;
+            mission_turn_ = false;
+            navigation_requested_xy_.setZero();
+            resetMissionLoopMonitor();
           }
           changeFSMExecState(WAIT_TARGET, "EMERGENCY_EXIT");
         }
@@ -894,6 +935,9 @@ namespace scan_planner
     }
     }
 
+    if (mission_goal_ && have_target_)
+      updateMissionLoopMonitor();
+
     finishProcess();
 
     data_disp_.header.stamp = node_->now();
@@ -912,6 +956,16 @@ namespace scan_planner
       return;
     }
 
+    if (mission_goal_)
+    {
+      if (replan_fail_count_ >= max_replan_fail_count_)
+      {
+        failMissionGoal(
+            "Planning failed after reaching the retry limit");
+      }
+      return;
+    }
+
     if (replan_fail_count_ >= max_replan_fail_count_)
     {
       RCLCPP_WARN(node_->get_logger(),
@@ -924,16 +978,19 @@ namespace scan_planner
   }
 
   void SCANReplanFSM::publishNavigationStatus(
-    const std::string & event,
-    const std::string & detail)
+    const std::string &event,
+    const std::string &detail,
+    const std::string &goal_id)
   {
     if (!navigation_status_pub_)
       return;
 
+    const std::string &active_id =
+        goal_id.empty() ? navigation_goal_id_ : goal_id;
     std::ostringstream payload;
     payload << "{\"event\":\"" << escapeJson(event)
             << "\",\"detail\":\"" << escapeJson(detail)
-            << "\",\"goal_id\":\"" << navigation_goal_id_ << "\"}";
+            << "\",\"goal_id\":\"" << escapeJson(active_id) << "\"}";
     std_msgs::msg::String message;
     message.data = payload.str();
     navigation_status_pub_->publish(message);
@@ -946,19 +1003,20 @@ namespace scan_planner
 
   void SCANReplanFSM::finishNavigationGoal()
   {
-    if (mission_goal_)
-    {
-      std_msgs::msg::Bool cancel;
-      cancel.data = true;
-      cancel_execution_pub_->publish(cancel);
-    }
+    if (!mission_goal_)
+      return;
+    std_msgs::msg::Bool cancel;
+    cancel.data = true;
+    cancel_execution_pub_->publish(cancel);
     if (withinNavigationGoalTolerance())
       publishNavigationStatus("goal_reached", "Robot reached the requested goal");
     else
       publishNavigationStatus("plan_failed", "Trajectory ended outside the goal tolerance");
     have_target_ = false;
     navigation_goal_id_.clear();
+    navigation_requested_xy_.setZero();
     mission_goal_ = false;
+    resetMissionLoopMonitor();
   }
 
   void SCANReplanFSM::finishMissionTurn(const std::string &event, const std::string &detail)
@@ -968,7 +1026,9 @@ namespace scan_planner
     cancel_execution_pub_->publish(cancel);
     publishNavigationStatus(event, detail);
     navigation_goal_id_.clear();
+    navigation_requested_xy_.setZero();
     mission_turn_ = mission_goal_ = false;
+    resetMissionLoopMonitor();
   }
 
   void SCANReplanFSM::cancelMissionGoal(const std::string &reason)
@@ -987,7 +1047,165 @@ namespace scan_planner
     changeFSMExecState(WAIT_TARGET, "MISSION");
     publishNavigationStatus("goal_cancelled", reason);
     navigation_goal_id_.clear();
+    navigation_requested_xy_.setZero();
     mission_goal_ = false;
+    resetMissionLoopMonitor();
+  }
+
+  void SCANReplanFSM::failMissionGoal(const std::string &reason)
+  {
+    if (!mission_goal_)
+      return;
+    const bool stopping_turn = mission_turn_;
+    std_msgs::msg::Bool cancel;
+    cancel.data = true;
+    if (cancel_execution_pub_)
+      cancel_execution_pub_->publish(cancel);
+    have_target_ = false;
+    have_new_target_ = false;
+    trigger_ = false;
+    need_hover_stop_ = !stopping_turn;
+    flag_escape_emergency_ = !stopping_turn;
+    replan_fail_count_ = 0;
+    publishNavigationStatus("plan_failed", reason);
+    mission_turn_ = false;
+    mission_goal_ = false;
+    navigation_goal_id_.clear();
+    navigation_requested_xy_.setZero();
+    resetMissionLoopMonitor();
+    changeFSMExecState(
+        stopping_turn ? WAIT_TARGET : EMERGENCY_STOP, "MISSION_FAILED");
+  }
+
+  void SCANReplanFSM::resetMissionLoopMonitor()
+  {
+    mission_pose_samples_.clear();
+    mission_loop_progress_reference_ = 0.0;
+    mission_loop_suspect_since_ = -1.0;
+    mission_last_sample_sec_ = 0.0;
+    mission_has_sample_ = false;
+  }
+
+  void SCANReplanFSM::updateMissionLoopMonitor()
+  {
+    const double now = node_->now().seconds();
+    const Eigen::Vector2d goal = navigation_requested_xy_;
+    const Eigen::Vector2d position = odom_pos_.head<2>();
+    const double goal_distance = (goal - position).norm();
+
+    if (goal_distance <= kLoopDetectionGoalToleranceM) {
+      mission_loop_suspect_since_ = -1.0;
+      return;
+    }
+
+    if (mission_loop_progress_reference_ - goal_distance >=
+        kLoopDetectionProgressResetM) {
+      mission_pose_samples_.clear();
+      mission_loop_progress_reference_ = goal_distance;
+      mission_loop_suspect_since_ = -1.0;
+    }
+
+    if (mission_has_sample_ &&
+        now - mission_last_sample_sec_ < kLoopDetectionSampleSec)
+      return;
+
+    mission_has_sample_ = true;
+    mission_last_sample_sec_ = now;
+    mission_pose_samples_.push_back({now, position});
+    while (!mission_pose_samples_.empty() &&
+           now - mission_pose_samples_.front().time_sec >
+               kLoopDetectionWindowSec) {
+      mission_pose_samples_.pop_front();
+    }
+
+    if (mission_pose_samples_.size() < 3) {
+      mission_loop_suspect_since_ = -1.0;
+      return;
+    }
+
+    const auto &first = mission_pose_samples_.front();
+    const auto &last = mission_pose_samples_.back();
+    const double first_goal_distance = (first.position - goal).norm();
+    const double progress = first_goal_distance - goal_distance;
+    const double net_displacement = (last.position - first.position).norm();
+
+    double path_length = 0.0;
+    double accumulated_turn = 0.0;
+    double goal_winding = 0.0;
+    int reversals = 0;
+    Eigen::Vector2d centroid = Eigen::Vector2d::Zero();
+    Eigen::Vector2d previous_direction = Eigen::Vector2d::Zero();
+    bool have_previous_direction = false;
+    double previous_bearing =
+        std::atan2(first.position.y() - goal.y(),
+                   first.position.x() - goal.x());
+
+    for (size_t i = 0; i < mission_pose_samples_.size(); ++i) {
+      const auto &sample = mission_pose_samples_[i];
+      centroid += sample.position;
+      if (i == 0)
+        continue;
+
+      const Eigen::Vector2d step =
+          sample.position - mission_pose_samples_[i - 1].position;
+      const double step_length = step.norm();
+      path_length += step_length;
+
+      if (step_length > 1e-3) {
+        const Eigen::Vector2d direction = step / step_length;
+        if (have_previous_direction) {
+          const double dot = std::max(
+              -1.0, std::min(1.0, previous_direction.dot(direction)));
+          const double cross =
+              previous_direction.x() * direction.y() -
+              previous_direction.y() * direction.x();
+          accumulated_turn += std::abs(std::atan2(cross, dot));
+          if (dot < -0.5)
+            ++reversals;
+        }
+        previous_direction = direction;
+        have_previous_direction = true;
+      }
+
+      const double bearing =
+          std::atan2(sample.position.y() - goal.y(),
+                     sample.position.x() - goal.x());
+      goal_winding += std::remainder(
+          bearing - previous_bearing, 2.0 * M_PI);
+      previous_bearing = bearing;
+    }
+
+    centroid /= static_cast<double>(mission_pose_samples_.size());
+    double radius = 0.0;
+    for (const auto &sample : mission_pose_samples_)
+      radius = std::max(radius, (sample.position - centroid).norm());
+
+    const double path_scale = std::max(path_length, 1e-9);
+    const double progress_ratio = progress / path_scale;
+    const double displacement_ratio = net_displacement / path_scale;
+    const double winding_turns = std::abs(goal_winding) / (2.0 * M_PI);
+
+    const bool has_progress = progress > kLoopDetectionMaxProgressM ||
+                              progress_ratio > kLoopDetectionMaxProgressRatio;
+    const bool confined_or_loop =
+        radius <= kLoopDetectionMaxRadiusM ||
+        displacement_ratio <= kLoopDetectionMaxDisplacementRatio;
+    const bool turning_or_oscillating =
+        accumulated_turn >= kLoopDetectionMinTurnRad ||
+        winding_turns >= kLoopDetectionMinWinding ||
+        reversals >= kLoopDetectionMinReversals;
+    const bool suspicious =
+        path_length >= kLoopDetectionMinPathM &&
+        !has_progress && confined_or_loop && turning_or_oscillating;
+
+    if (!suspicious) {
+      mission_loop_suspect_since_ = -1.0;
+      return;
+    }
+    if (mission_loop_suspect_since_ < 0.0)
+      mission_loop_suspect_since_ = now;
+    if (now - mission_loop_suspect_since_ >= kLoopDetectionHoldSec)
+      failMissionGoal("No progress while moving around goal");
   }
 
   std::string SCANReplanFSM::turnBlocked(double angle) const

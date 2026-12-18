@@ -3,6 +3,7 @@
 
 #include <Eigen/Eigen>
 #include <algorithm>
+#include <deque>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
 #include <nav_msgs/msg/odometry.hpp>
@@ -128,11 +129,24 @@ namespace scan_planner
     double mission_yaw_{0.0};
     rclcpp::Time turn_deadline_;
     rclcpp::Time turn_aligned_since_;
+    struct MissionPoseSample
+    {
+      double time_sec{0.0};
+      Eigen::Vector2d position{Eigen::Vector2d::Zero()};
+    };
+    std::deque<MissionPoseSample> mission_pose_samples_;
+    double mission_loop_progress_reference_{0.0};
+    double mission_loop_suspect_since_{-1.0};
+    double mission_last_sample_sec_{0.0};
+    bool mission_has_sample_{false};
     std::string turnBlocked(double angle) const;
     void finishMissionTurn(const std::string &event, const std::string &detail);
     void acceptNavigationGoal(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg, bool mission);
     void navigationCommandCallback(const std_msgs::msg::String::ConstSharedPtr &msg);
     void cancelMissionGoal(const std::string &reason);
+    void failMissionGoal(const std::string &reason);
+    void resetMissionLoopMonitor();
+    void updateMissionLoopMonitor();
     bool withinNavigationGoalTolerance() const;
     void finishNavigationGoal();
     rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr self_inflation_pub_;
@@ -157,8 +171,9 @@ namespace scan_planner
     void finishProcess();
     bool tryStartRecoveryBackup();
     void publishNavigationStatus(
-      const std::string & event,
-      const std::string & detail = "");
+      const std::string &event,
+      const std::string &detail,
+      const std::string &goal_id = "");
     void publishSelfInflationMarker();
     double getOdomYaw() const;
     double estimateYawFromSegment(const Eigen::Vector3d &from, const Eigen::Vector3d &to) const;
