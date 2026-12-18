@@ -18,6 +18,7 @@ import threading
 import time
 import traceback
 import zlib
+from urllib.request import urlopen
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -38,11 +39,6 @@ from std_msgs.msg import Bool, Float32, String
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker
 
-try:
-    from unitree_go.msg import LowState
-except ImportError:
-    LowState = None
-
 
 MAGIC = b"SCWB"
 VERSION = 3
@@ -54,6 +50,10 @@ CLOCK_ACK = "__scan_wifi_clock_ack__"
 CLOCK_APPLY = "__scan_wifi_clock_apply__"
 ENABLE_COMPRESSION = False
 BATTERY_TOPIC = "/go2/battery_percent"
+BATTERY_STATE_URL = os.environ.get(
+    "SCAN_BATTERY_STATE_URL",
+    "http://192.168.123.18:8766/state.json",
+)
 
 
 class Topic:
@@ -81,7 +81,7 @@ UPLINK = [
         "std_msgs/msg/Float32",
         Float32,
         "sensor",
-        1.0,
+        0.0,
     ),
     Topic("/LIO/odom_imu", "nav_msgs/msg/Odometry", Odometry, "sensor"),
     Topic(
@@ -90,7 +90,7 @@ UPLINK = [
         Odometry,
         "sensor",
     ),
-    Topic("/LIO/clouds_lidar", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.20),
+    Topic("/LIO/clouds_lidar", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.05),
     Topic("/relocalization/map", "sensor_msgs/msg/PointCloud2", PointCloud2, "latched"),
     Topic("/relocalization/status", "std_msgs/msg/String", String, "latched"),
     Topic("/relocalization/fitness", "std_msgs/msg/Float32", Float32, "latched"),
@@ -366,10 +366,12 @@ class ServerNode(Node):
         super().__init__("scan_wifi_state_server")
         self.store = FrameStore()
         self.last_emit = {}
+        self._persistent_payloads = {}
         self.battery_spec = next(
             topic for topic in UPLINK if topic.name == BATTERY_TOPIC
         )
-        self.last_battery_publish = 0.0
+        self._battery_stop = threading.Event()
+        self._last_battery_error = 0.0
         self._downlink_lock = threading.Lock()
         self.downlink = {topic.name: topic for topic in DOWNLINK}
         self.downlink_publishers = {
@@ -389,33 +391,35 @@ class ServerNode(Node):
                 callback_group=group,
                 raw=topic.message_cls is not Marker,
             )
-        if LowState is not None:
-            self.create_subscription(
-                LowState,
-                "/lowstate",
-                self.on_low_state,
-                make_qos("sensor"),
-                callback_group=ReentrantCallbackGroup(),
-                raw=True,
-            )
+        threading.Thread(
+            target=self.battery_loop,
+            name="go2-battery-poller",
+            daemon=True,
+        ).start()
         self.get_logger().info("SCAN Wi-Fi state server ready")
 
-    def on_low_state(self, raw):
-        if not self.store.wants(BATTERY_TOPIC):
-            return
-        now = time.monotonic()
-        if now - self.last_battery_publish < 1.0:
-            return
-        self.last_battery_publish = now
-        try:
-            message = deserialize_message(raw, LowState)
-            battery = Float32()
-            battery.data = float(max(0, min(100, message.bms_state.soc)))
-            self.on_uplink(self.battery_spec, battery)
-        except Exception:
-            self.get_logger().error(
-                "battery decode failed\n%s" % traceback.format_exc()
-            )
+    def battery_loop(self):
+        while not self._battery_stop.is_set() and rclpy.ok():
+            if self.store.wants(BATTERY_TOPIC):
+                try:
+                    with urlopen(BATTERY_STATE_URL, timeout=0.8) as response:
+                        state = json.loads(response.read(16384))
+                    battery = Float32()
+                    battery.data = float(
+                        max(0.0, min(100.0, float(state["battery_soc"])))
+                    )
+                    self.on_uplink(self.battery_spec, battery)
+                except Exception as exc:
+                    now = time.monotonic()
+                    if now - self._last_battery_error >= 30.0:
+                        self._last_battery_error = now
+                        self.get_logger().warning(
+                            "battery state unavailable: %s" % exc
+                        )
+            self._battery_stop.wait(1.0)
+
+    def stop(self):
+        self._battery_stop.set()
 
     def on_uplink(self, spec, msg):
         persistent = spec.profile == "latched"
@@ -432,6 +436,10 @@ class ServerNode(Node):
                 payload = bytes(msg)
             else:
                 payload = serialize_message(msg)
+            if persistent:
+                if self._persistent_payloads.get(spec.name) == payload:
+                    return
+                self._persistent_payloads[spec.name] = payload
             item = (
                 spec.name,
                 spec.type_name,
@@ -564,10 +572,46 @@ def run_server(args):
         server.close()
         for thread in client_threads:
             thread.join(timeout=1.0)
+        node.stop()
         executor.shutdown()
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
+
+
+class BoundedQueue:
+    def __init__(self, max_items):
+        self._condition = threading.Condition()
+        self._items = collections.deque()
+        self._max_items = max_items
+        self._closed = False
+
+    def put(self, item):
+        with self._condition:
+            if self._closed:
+                return
+            if len(self._items) >= self._max_items:
+                self._items.popleft()
+            self._items.append(item)
+            self._condition.notify()
+
+    def get(self, timeout):
+        with self._condition:
+            if not self._items and not self._closed:
+                self._condition.wait(timeout)
+            if not self._items:
+                return None
+            return self._items.popleft()
+
+    def clear(self):
+        with self._condition:
+            self._items.clear()
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._items.clear()
+            self._condition.notify_all()
 
 
 class ClientNode(Node):
@@ -576,7 +620,10 @@ class ClientNode(Node):
         self._connection = None
         self._connection_lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._publisher_lock = threading.Lock()
         self._topic_publishers = {}
+        self._fast_queue = BoundedQueue(64)
+        self._heavy_queue = BoundedQueue(1)
         for topic in DOWNLINK:
             group = ReentrantCallbackGroup()
             self.create_subscription(
@@ -586,7 +633,42 @@ class ClientNode(Node):
                 make_qos("reliable"),
                 callback_group=group,
             )
+        for queue in (self._fast_queue, self._heavy_queue):
+            threading.Thread(
+                target=self.publish_loop,
+                args=(queue,),
+                daemon=True,
+            ).start()
         self.get_logger().info("SCAN Wi-Fi state client ready")
+
+    def enqueue_uplink(self, frame):
+        queue = (
+            self._heavy_queue
+            if frame[0] == "/grid_map/occupancy_inflate"
+            else self._fast_queue
+        )
+        queue.put(frame)
+
+    def clear_queues(self):
+        self._fast_queue.clear()
+        self._heavy_queue.clear()
+
+    def publish_loop(self, queue):
+        while rclpy.ok():
+            frame = queue.get(0.5)
+            if frame is None:
+                continue
+            try:
+                self.publish_uplink(*frame)
+            except Exception:
+                self.get_logger().error(
+                    "uplink publish failed for %s\n%s"
+                    % (frame[0], traceback.format_exc())
+                )
+
+    def close_publishers(self):
+        self._fast_queue.close()
+        self._heavy_queue.close()
 
     def attach(self, conn):
         with self._connection_lock:
@@ -615,15 +697,16 @@ class ClientNode(Node):
         if message_cls is None:
             self.get_logger().warning("unknown message type %s" % type_name)
             return
-        publisher = self._topic_publishers.get(topic)
-        if publisher is None:
-            spec = next((item for item in UPLINK if item.name == topic), None)
-            profile = spec.profile if spec is not None else "reliable"
-            qos = output_qos(profile)
-            if message_cls is Marker:
-                qos.depth = 10
-            publisher = self.create_publisher(message_cls, topic, qos)
-            self._topic_publishers[topic] = publisher
+        with self._publisher_lock:
+            publisher = self._topic_publishers.get(topic)
+            if publisher is None:
+                spec = next((item for item in UPLINK if item.name == topic), None)
+                profile = spec.profile if spec is not None else "reliable"
+                qos = output_qos(profile)
+                if message_cls is Marker:
+                    qos.depth = 10
+                publisher = self.create_publisher(message_cls, topic, qos)
+                self._topic_publishers[topic] = publisher
         message = deserialize_message(payload, message_cls)
         publisher.publish(message)
 
@@ -689,7 +772,7 @@ def run_client(args):
                             "Wi-Fi timestamps: native Go2 time (no offset)"
                         )
                         continue
-                    node.publish_uplink(topic, type_name, payload)
+                    node.enqueue_uplink((topic, type_name, payload))
                     count += 1
                     now = time.monotonic()
                     if now - last_report >= 10.0:
@@ -700,11 +783,13 @@ def run_client(args):
                     node.get_logger().warning("Go2 Wi-Fi bridge disconnected: %s" % exc)
             finally:
                 node.detach()
+                node.clear_queues()
                 conn.close()
             time.sleep(1.0)
     except KeyboardInterrupt:
         pass
     finally:
+        node.close_publishers()
         executor.shutdown()
         node.destroy_node()
         if rclpy.ok():
