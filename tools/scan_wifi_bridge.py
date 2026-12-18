@@ -90,7 +90,7 @@ UPLINK = [
         Odometry,
         "sensor",
     ),
-    Topic("/LIO/clouds_lidar", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.05),
+    Topic("/LIO/clouds_lidar", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.20),
     Topic("/relocalization/map", "sensor_msgs/msg/PointCloud2", PointCloud2, "latched"),
     Topic("/relocalization/status", "std_msgs/msg/String", String, "latched"),
     Topic("/relocalization/fitness", "std_msgs/msg/Float32", Float32, "latched"),
