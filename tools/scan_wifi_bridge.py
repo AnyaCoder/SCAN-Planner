@@ -38,6 +38,11 @@ from std_msgs.msg import Bool, Float32, String
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker
 
+try:
+    from unitree_go.msg import LowState
+except ImportError:
+    LowState = None
+
 
 MAGIC = b"SCWB"
 VERSION = 3
@@ -48,6 +53,7 @@ CLOCK_PROBE = "__scan_wifi_clock_probe__"
 CLOCK_ACK = "__scan_wifi_clock_ack__"
 CLOCK_APPLY = "__scan_wifi_clock_apply__"
 ENABLE_COMPRESSION = False
+BATTERY_TOPIC = "/go2/battery_percent"
 
 
 class Topic:
@@ -69,6 +75,14 @@ UPLINK = [
     Topic("/tf_static", "tf2_msgs/msg/TFMessage", TFMessage, "latched"),
     Topic("/LIO/odom_vehicle", "nav_msgs/msg/Odometry", Odometry, "sensor"),
     Topic("/go2/imu_yaw", "std_msgs/msg/Float32", Float32, "sensor", 0.02),
+    Topic("/gnss", "std_msgs/msg/String", String, "sensor", 0.10),
+    Topic(
+        BATTERY_TOPIC,
+        "std_msgs/msg/Float32",
+        Float32,
+        "sensor",
+        1.0,
+    ),
     Topic("/LIO/odom_imu", "nav_msgs/msg/Odometry", Odometry, "sensor"),
     Topic(
         "/LIO/relocalized/odom_vehicle",
@@ -352,6 +366,10 @@ class ServerNode(Node):
         super().__init__("scan_wifi_state_server")
         self.store = FrameStore()
         self.last_emit = {}
+        self.battery_spec = next(
+            topic for topic in UPLINK if topic.name == BATTERY_TOPIC
+        )
+        self.last_battery_publish = 0.0
         self._downlink_lock = threading.Lock()
         self.downlink = {topic.name: topic for topic in DOWNLINK}
         self.downlink_publishers = {
@@ -360,6 +378,8 @@ class ServerNode(Node):
         }
 
         for topic in UPLINK:
+            if topic.name == BATTERY_TOPIC:
+                continue
             group = ReentrantCallbackGroup()
             self.create_subscription(
                 topic.message_cls,
@@ -368,7 +388,33 @@ class ServerNode(Node):
                 make_qos(topic.profile),
                 callback_group=group,
             )
+        if LowState is not None:
+            self.create_subscription(
+                LowState,
+                "/lowstate",
+                self.on_low_state,
+                make_qos("sensor"),
+                callback_group=ReentrantCallbackGroup(),
+                raw=True,
+            )
         self.get_logger().info("SCAN Wi-Fi state server ready")
+
+    def on_low_state(self, raw):
+        if not self.store.wants(BATTERY_TOPIC):
+            return
+        now = time.monotonic()
+        if now - self.last_battery_publish < 1.0:
+            return
+        self.last_battery_publish = now
+        try:
+            message = deserialize_message(raw, LowState)
+            battery = Float32()
+            battery.data = float(max(0, min(100, message.bms_state.soc)))
+            self.on_uplink(self.battery_spec, battery)
+        except Exception:
+            self.get_logger().error(
+                "battery decode failed\n%s" % traceback.format_exc()
+            )
 
     def on_uplink(self, spec, msg):
         persistent = spec.profile == "latched"
