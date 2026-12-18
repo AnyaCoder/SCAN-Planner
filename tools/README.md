@@ -78,8 +78,10 @@ SCAN visualization graph across the Go2 Wi-Fi link:
 On Go2:
 
 ```bash
-python3 /home/unitree/SCAN-Planner/tools/scan_wifi_bridge.py \
-  --server --bind 0.0.0.0 --port 9000
+systemctl --user enable --now \
+  go2-l1.service go2-livox.service go2-fastlio.service \
+  go2-lio-bridge.service go2-scan.service go2-sport-bridge.service \
+  go2-wifi-bridge.service
 ```
 
 On the workstation:
@@ -90,17 +92,18 @@ python3 tools/scan_wifi_bridge.py \
 ```
 
 The bridge keeps only the newest sample per topic, rejects stale backlogs, and
-compensates the timestamp offset between the two clocks in both directions.
+forwards native Go2 timestamps without applying a clock offset.
+Uplink topics are subscribed only while at least one connected client asks for
+them. Large non-Marker messages use rclpy's raw CDR path, so the bridge forwards
+serialized bytes without deserializing and re-serializing every point cloud.
+Each frame is encoded once and shared by all matching clients.
 The TCP server accepts multiple clients concurrently. Each client has its own
 latest-value queue, so a slow client drops old frames without blocking another
 client. A non-latched topic is serialized only while at least one connected
 client subscribes to it, so the bridge does not spend Go2 CPU building frames
 that no one will receive.
 The server always accepts multiple clients on the same port without an IP
-filter. No workstation IP configuration is needed. The obsolete
-`SCAN_BRIDGE_ALLOW_CLIENT` environment variable and `--allow-client` argument
-no longer restrict connections; the argument remains accepted for old launch
-commands.
+filter. No workstation IP configuration is needed.
 Stopping one workstation's Scan stack leaves this shared Go2 bridge available
 for other connected workstations; each station stops only its local client.
 
@@ -121,14 +124,17 @@ python3 tools/scan_wifi_bridge.py \
   --client --host 192.168.76.1 --port 9000 --topics none
 ```
 
-The filter is negotiated during the clock handshake. Topics not requested by
+The filter is negotiated during the session handshake. Topics not requested by
 any connected client are skipped before serialization. The bridge protocol
 version is bumped whenever this handshake changes; all machines must be
 updated together.
 Global compression is off by default. `/grid_map/occupancy_inflate` is always
 compressed per-topic and limited to 1 Hz because a raw frame is about 3.9 MB;
 use global `--compress` only on a severely bandwidth-limited link.
-`start_scan_stack.sh` starts and stops both ends automatically.
+Go2's shared stack is managed by user systemd units under `systemd/user/`.
+`start_scan_stack.sh` only starts missing units and then launches the
+workstation-side bridge, camera, recorders and RViz. `stop_scan_stack.sh`
+keeps those Go2 units running unless `--stop-go2` is passed explicitly.
 
 The workstation pulls the Go2 front camera directly from
 `http://192.168.76.1:8765/frame.jpg` over Wi-Fi, without adding a ROS node on
@@ -217,6 +223,16 @@ source /opt/ros/foxy/setup.bash
 colcon build --packages-select scan_planner \
   --cmake-args -DCMAKE_BUILD_TYPE=Release
 ```
+
+# Optional Astra mission interface
+
+`scan_planner` includes the optional mission goal, status, and cancellation
+topics used by Astra, alongside the normal `/move_base_simple/goal` path.
+Astra missions do not use automatic recovery; after the configured consecutive
+planning-failure limit they stop and report `plan_failed`. Active missions also
+monitor executed motion for confined, non-progressing loops and return
+`plan_failed` after a sustained loop. A manual goal can supersede an active
+mission; concurrent mission goals are rejected with `plan_rejected`.
 
 Start or stop the overlay without restarting LIO or SCAN:
 
@@ -318,13 +334,10 @@ scan_planner_node:
     fsm.waypoints: [x0, y0, z0, x1, y1, z1]
 ```
 
-Copy the YAML to Go2 and start waypoint navigation with:
-
-```bash
-SCAN_NAVI_MODE=2 \
-SCAN_KEYPOINTS_FILE=/home/unitree/SCAN-Planner/maps/clicked_waypoints.yaml \
-./tools/start_scan_stack.sh --restart
-```
+The shared `go2-scan.service` runs `navi_mode:=1` so manual RViz goals and
+Astra mission goals can use the same planner. For a one-off preset-waypoint
+run, stop `go2-scan.service` on Go2 and launch `scan_planner` with
+`navi_mode:=2` and `keypoints_file:=...`; start the unit again afterwards.
 
 If the saved PCD is in another frame, set it to `world` or transform it first;
 the recorder ignores clicks whose frame is not `world` or `map`.
@@ -347,12 +360,13 @@ pcd_save:
 To save the dense map together with the path points while the stack is still
 running, use `save_relocalization_bundle.sh` as described above.
 
-Set `SCAN_SAVE_MAP_ON_STOP=1` to save the accumulated map before
-`stop_scan_stack.sh` stops FAST-LIO2. Saving is disabled by default to avoid
-writing a large PCD on every restart. Saving exports a snapshot without clearing
-the accumulated map. Memory use grows with newly observed voxels, rather than
-with every repeated scan; exploring more space still increases the saved map.
-The navigation window, grid resolution, and FAST-LIO matching map are unchanged.
+Set `SCAN_SAVE_MAP_ON_STOP=1` together with
+`./tools/stop_scan_stack.sh --stop-go2` to save the accumulated map before
+stopping FAST-LIO2. Saving is disabled by default to avoid writing a large PCD
+on every restart. Saving exports a snapshot without clearing the accumulated
+map. Memory use grows with newly observed voxels, rather than with every
+repeated scan; exploring more space still increases the saved map. The
+navigation window, grid resolution, and FAST-LIO matching map are unchanged.
 
 Reference DDS configurations:
 

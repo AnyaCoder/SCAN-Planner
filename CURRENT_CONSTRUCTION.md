@@ -1,6 +1,6 @@
 # 当前施工：长程任务导航
 
-更新日期：2026-12-16
+更新日期：2026-12-18
 
 当前可运行的自动导航入口是“Jev 快慢导航”。Jev 负责从程序生成的
 `HIT/MID` 地面点中选点，程序负责反投影并把点交给 SCAN，VLM 负责管理子任务、
@@ -8,13 +8,48 @@
 当前 Jev 运行链路不导入 ProFocus，也不运行它的导航图或模型流程。
 标题含“历史”的章节记录旧单步 VLM 和已撤回实验。
 
+## Go2 可选任务回执接口
+
+Astra 使用独立的可选任务接口，不替换原有手动导航：
+
+- `/planning/mission_goal` 接收 `PoseStamped`，仅在 `navi_mode=1`、已有里程计
+  且规划器空闲时接受。
+- `/planning/navigation_status` 回传 `goal_accepted`、`plan_rejected`、
+  `goal_reached`、`plan_failed`、`goal_cancelled`，并携带目标编号。
+- `/planning/navigation_command` 的 `cancel <goal_id>` 停止当前任务；
+  `planning/cancel_execution` 只让闭环控制器停止当前轨迹。
+- Astra 任务不做猜测式后退恢复；局部规划连续失败达到
+  `fsm.max_replan_fail_count` 后立即停止并回传 `plan_failed`，交由 Astra
+  重新观察或转向。
+- Astra 任务同时监控实际运动序列：在最近 12 秒内，若路径长度、净推进、
+  包围半径和转向/绕行量满足无进展循环条件并持续 2 秒，立即停止并回传
+  `plan_failed`。获得 0.10 米真实目标进展会清除该计数。
+- `/move_base_simple/goal` 及其手动规划、恢复和控制器逻辑保持原样。手动目标
+  可接管正在执行的 Astra 任务，但不会发布任务回执。
+
+## Go2 常驻共享服务
+
+Go2 的 `go2-l1`、`go2-livox`、`go2-fastlio`、`go2-lio-bridge`、`go2-scan`、
+`go2-sport-bridge`、`go2-wifi-bridge` 由 `systemd --user` 托管并随开机启动，
+配置存放在 `systemd/user/`。ROS 话题天然是单生产者、多订阅者；
+`scan_wifi_bridge.py --server` 支持多个并发客户端，每个客户端有独立队列和
+主题过滤，并直接透传 Go2 原生时间戳。`insta360-camera-net` 作为单一相机
+发送端常驻，A4000 的 HTTP 服务负责多消费者读取。
+
+`start_scan_stack.sh` 和 Astra `tools/start-astra` 都只幂等启动缺失的
+systemd 单元，不再上传桥脚本或通过 SSH 重复拉起节点。`stop_scan_stack.sh`
+默认只停工作站侧组件；只有显式 `--stop-go2` 才会停 Go2 常驻服务。
+
 ## Go2 校园网自动认证
 
 Go2 的 `wlan1` 使用 NetworkManager 连接 `web.wlan.bjtu`，开机自动关联并在
-拿到 IPv4 后添加校园网认证所需路由。用户级 oneshot 服务
-`bjtu-campus-portal.service` 由 `tools/bjtu-campus-portal.sh` 等待 `wlan1`，
-随后只执行一次门户登录 `curl` 后退出，不驻留后台进程。账号和密码保存在 Go2
+拿到 IPv4 后添加校园网认证所需路由。`bjtu-campus-portal.timer` 每分钟检查
+联网状态，仅在本机离线时由 `bjtu-campus-portal.service` 调用
+`tools/bjtu-campus-portal.sh` 重新认证；在线时直接退出。账号和密码保存在 Go2
 本机的 `~/.config/bjtu-campus-portal.conf`（权限 `600`），不进入仓库或日志。
+工作站启动 SCAN 或 Astra 时会通过 SSH 检查 Go2 `wlan1` 是否已连接并认证校园网：
+已获取地址但未认证时触发一次 `bjtu-campus-portal.service`；SCAN 仍不可用时只告警，
+继续使用 Go2 热点链路，Astra 则停止启动并提示先完成校园网认证。
 
 ## 本轮代码整理与控制接口
 
@@ -49,10 +84,10 @@ Jev 默认关闭；旧入口按需启动 raw 解码。设置 `SCAN_JEV_ENABLE=1`
 ## 共享多客户端接入
 
 Go2 TCP 桥固定按多客户端服务使用，同一 9000 端口接受多个工作站，不再按
-工作站 IP 限制接入。旧 `SCAN_BRIDGE_ALLOW_CLIENT` 环境变量不再读取；
-`--allow-client` 只兼容旧启动命令，不再限制连接。启动脚本复用已有桥，
+工作站 IP 限制接入。旧 `SCAN_BRIDGE_ALLOW_CLIENT` 与 `--allow-client`
+已删除。启动脚本复用已有 systemd 桥，
 本机恢复使用 `tools/restart_rviz.sh`，保留其他客户端及狗上的雷达、定位、规划。
-Go2 更新只定点移除接入限制，保留同事新增的电池状态等功能，旧文件已备份。
+桥同时转发电池状态、GNSS 和 Astra 任务回执，并透传 Go2 原生时间戳。
 
 本机经 USB Wi-Fi 连接 Go2（192.168.76.1），内置 Wi-Fi 保留服务器连接；
 本机点云桥、相机转发与 RViz 已重新启动，Jev、VLM 和任务服务保持运行。
@@ -565,6 +600,9 @@ colcon test --packages-select plan_env --event-handlers console_direct+ --return
 ./tools/start_vlm_pixel_shadow.sh
 ./tools/stop_scan_stack.sh
 ```
+
+Go2 核心服务默认保持常驻；确需完整停机时使用
+`./tools/stop_scan_stack.sh --stop-go2`。
 
 ## 后续工作
 
