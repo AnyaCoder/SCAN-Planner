@@ -57,6 +57,26 @@ wait_local_topic() {
   return 1
 }
 
+wait_local_topics() {
+  local timeout_s=$1
+  shift
+  local deadline=$((SECONDS + timeout_s))
+  while (( SECONDS < deadline )); do
+    local topics
+    topics=$(timeout 5 ros2 topic list --no-daemon --spin-time 1 2>/dev/null) || topics=
+    local missing=0
+    for topic in "$@"; do
+      if ! grep -Fxq -- "$topic" <<<"$topics"; then
+        missing=1
+        break
+      fi
+    done
+    (( missing == 0 )) && return 0
+    sleep 1
+  done
+  return 1
+}
+
 stop_local_pgids() {
   local label=$1
   local pattern=$2

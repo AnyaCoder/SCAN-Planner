@@ -163,57 +163,52 @@ open_local_terminal() {
   return 1
 }
 
-wait_for_remote_topic() {
-  local topic=$1
-  local timeout_s=$2
+wait_for_remote_runtime() {
+  local timeout_s=${1:-40}
   local body
   body=$(cat <<EOF
 deadline=\$((SECONDS + $timeout_s))
 while (( SECONDS < deadline )); do
-  if timeout 4 ros2 topic list --no-daemon --spin-time 1 2>/dev/null | grep -Fxq -- $(printf '%q' "$topic"); then
-    exit 0
-  fi
+  services_ok=1
+  for unit in ${GO2_CORE_SERVICES[*]}; do
+    systemctl --user is-active --quiet "\$unit" || { services_ok=0; break; }
+  done
+  (( services_ok == 1 )) && break
   sleep 1
 done
-exit 1
-EOF
-)
-  remote_run "$body"
-}
+(( services_ok == 1 )) || exit 10
 
-wait_for_remote_node() {
-  local node=$1
-  local timeout_s=$2
-  local body
-  body=$(cat <<EOF
-deadline=\$((SECONDS + $timeout_s))
+topics_ok=0
 while (( SECONDS < deadline )); do
-  if timeout 4 ros2 node list --no-daemon --spin-time 1 2>/dev/null | grep -Fxq -- $(printf '%q' "$node"); then
-    exit 0
+  topics=\$(timeout 5 ros2 topic list --no-daemon --spin-time 1 2>/dev/null) || topics=
+  missing_topic=0
+  for topic in /livox/lidar /livox/imu /Odometry /LIO/odom_vehicle /LIO/clouds_lidar /grid_map/occupancy /tf; do
+    printf '%s\n' "\$topics" | grep -Fxq -- "\$topic" || { missing_topic=1; break; }
+  done
+  if (( missing_topic == 0 )); then
+    topics_ok=1
+    break
   fi
   sleep 1
 done
-exit 1
-EOF
-)
-  remote_run "$body"
-}
+(( topics_ok == 1 )) || exit 11
 
-wait_for_remote_log() {
-  local unit=$1
-  local needle=$2
-  local timeout_s=$3
-  local body
-  body=$(cat <<EOF
-deadline=\$((SECONDS + $timeout_s))
 while (( SECONDS < deadline )); do
-  if journalctl --user -u $(printf '%q' "$unit") -b --no-pager -o cat 2>/dev/null |
-      grep -Fq -- $(printf '%q' "$needle"); then
-    exit 0
-  fi
+  missing_log=0
+  for spec in \
+    "go2-fastlio.service|Initialize the map kdtree" \
+    "go2-lio-bridge.service|rx/s odom=" \
+    "go2-scan.service|wait for goal" \
+    "go2-sport-bridge.service|Direct bridge ready"; do
+    unit=\${spec%%|*}
+    needle=\${spec#*|}
+    journalctl --user-unit "\$unit" -b --no-pager -o cat 2>/dev/null |
+      grep -Fq -- "\$needle" || { missing_log=1; break; }
+  done
+  (( missing_log == 0 )) && exit 0
   sleep 1
 done
-exit 1
+exit 12
 EOF
 )
   remote_run "$body"
@@ -253,7 +248,7 @@ wait_for_local_log() {
 show_remote_unit() {
   local unit=$1
   printf '\n--- %s ---\n' "$unit" >&2
-  remote_run "journalctl --user -u $(printf '%q' "$unit") -n 80 --no-pager 2>/dev/null || true" >&2 || true
+  remote_run "journalctl --user-unit $(printf '%q' "$unit") -n 80 --no-pager 2>/dev/null || true" >&2 || true
 }
 
 local_rviz_running() {
@@ -460,34 +455,23 @@ ros2 daemon stop >/dev/null 2>&1 || true
 printf '\n[1/5] 检查 Go2 校园网与常驻导航链路\n'
 check_go2_campus_network
 ensure_remote_core || { show_remote_unit go2-wifi-bridge.service; die "Go2 常驻导航服务未就绪"; }
-wait_for_remote_topic /livox/lidar 30 || { show_remote_unit go2-livox.service; die "Mid-360 未发布 /livox/lidar"; }
-wait_for_remote_topic /livox/imu 30 || { show_remote_unit go2-livox.service; die "Mid-360 未发布 /livox/imu"; }
-wait_for_remote_topic /Odometry 40 || { show_remote_unit go2-fastlio.service; die "FAST-LIO2 未发布 /Odometry"; }
-wait_for_remote_log go2-fastlio.service "Initialize the map kdtree" 30 || \
-  { show_remote_unit go2-fastlio.service; die "FAST-LIO2 地图初始化未完成"; }
-wait_for_remote_topic /LIO/odom_vehicle 30 || \
-  { show_remote_unit go2-lio-bridge.service; die "bridge 未发布 /LIO/odom_vehicle"; }
-wait_for_remote_topic /LIO/clouds_lidar 30 || \
-  { show_remote_unit go2-lio-bridge.service; die "bridge 未发布 /LIO/clouds_lidar"; }
-wait_for_remote_log go2-lio-bridge.service "rx/s odom=" 30 || \
-  { show_remote_unit go2-lio-bridge.service; die "bridge 未收到 LIO 数据"; }
-wait_for_remote_node /scan_planner_node 40 || \
-  { show_remote_unit go2-scan.service; die "SCAN-Planner 节点未启动"; }
-wait_for_remote_topic /grid_map/occupancy 40 || \
-  { show_remote_unit go2-scan.service; die "SCAN-Planner 未发布栅格地图"; }
-wait_for_remote_log go2-scan.service "wait for goal" 30 || \
-  { show_remote_unit go2-scan.service; die "SCAN-Planner 未进入等待目标状态"; }
-wait_for_remote_node /cmd_vel_sport_bridge 30 || \
-  { show_remote_unit go2-sport-bridge.service; die "cmd_vel_sport_bridge 未启动"; }
+wait_for_remote_runtime 40 || {
+  show_remote_unit go2-livox.service
+  show_remote_unit go2-fastlio.service
+  show_remote_unit go2-lio-bridge.service
+  show_remote_unit go2-scan.service
+  show_remote_unit go2-sport-bridge.service
+  die "Go2 导航链路未就绪"
+}
+printf 'Go2 导航链路已就绪\n'
 
 printf '[2/5] 启动工作站 Wi-Fi TCP 客户端\n'
 start_local wifi_bridge \
   "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT"
 wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi timestamps:" 25 || \
   { tail -n 80 "$LOCAL_LOG_DIR/wifi_bridge.log" >&2 2>/dev/null || true; die "工作站 TCP 桥未连上 Go2"; }
-wait_local_topic /tf 25 || die "本地 TCP 桥未发布 /tf"
-wait_local_topic /LIO/clouds_lidar 30 || die "本地 TCP 桥未转发 /LIO/clouds_lidar"
-wait_local_topic /grid_map/occupancy 30 || die "本地 TCP 桥未转发 /grid_map/occupancy"
+wait_local_topics 30 /tf /LIO/clouds_lidar /grid_map/occupancy || \
+  die "本地 TCP 桥未转发所需话题"
 printf '[3/5] 启动工作站前置相机与可选感知\n'
 if (( CAMERA_ENABLED == 1 )); then
   front_camera_start "$LOCAL_WS" "$LOCAL_PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
@@ -596,7 +580,7 @@ printf '\n[5/5] 打开工作站 RViz\n'
 export VISUAL_JEV_HOST VISUAL_JEV_PORT GO2_WIFI_HOST
 export SCAN_CAMERA_URL=$CAMERA_URL
 printf '启动完成。远端日志:\n'
-printf '  ssh %s journalctl --user -f -u go2-scan.service -u go2-lio-bridge.service -u go2-fastlio.service\n' "$GO2_HOST"
+printf '  ssh %s journalctl --user-unit go2-scan.service --user-unit go2-lio-bridge.service --user-unit go2-fastlio.service -f\n' "$GO2_HOST"
 printf '本地 TCP 桥日志: %s/wifi_bridge.log\n' "$LOCAL_LOG_DIR"
 if clicked_waypoints_enabled; then
   printf '路径点记录器日志: %s/clicked_waypoints.log\n' "$LOCAL_LOG_DIR"

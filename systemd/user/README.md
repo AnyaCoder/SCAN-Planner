@@ -40,5 +40,5 @@ ssh unitree@192.168.76.1 \
 ssh unitree@192.168.76.1 \
   'systemctl --user is-active go2-l1 go2-livox go2-fastlio go2-lio-bridge go2-scan go2-sport-bridge go2-wifi-bridge'
 ssh unitree@192.168.76.1 \
-  'journalctl --user -f -u go2-scan -u go2-fastlio -u go2-wifi-bridge'
+  'journalctl --user-unit go2-scan.service --user-unit go2-fastlio.service --user-unit go2-wifi-bridge.service -f'
 ```
