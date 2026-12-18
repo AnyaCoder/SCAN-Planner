@@ -12,6 +12,28 @@ REMOTE_DDS_CONFIG=${SCAN_REMOTE_DDS_CONFIG:-$REMOTE_HOME/.config/ros2/cyclonedds
 SAVE_MAP_ON_STOP=${SCAN_SAVE_MAP_ON_STOP:-0}
 KEEP_VLM_SERVICES=${SCAN_KEEP_VLM_SERVICES:-0}
 KEEP_VISUAL_JEV=${SCAN_KEEP_VISUAL_JEV:-0}
+STOP_GO2_CORE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --stop-go2) STOP_GO2_CORE=1 ;;
+    -h|--help)
+      cat <<'EOF'
+用法: stop_scan_stack.sh [--stop-go2]
+
+默认只停止工作站侧组件和 Go2 的临时辅助服务；Go2 上一组常驻导航服务
+（Livox、FAST-LIO2、lio_bridge、SCAN、速度桥、Wi-Fi 桥、L1）继续运行。
+只有显式传入 --stop-go2 才会停止这些常驻 systemd 服务。
+
+环境变量:
+  SCAN_SAVE_MAP_ON_STOP=1   与 --stop-go2 同用时先调用 /map_save
+EOF
+      exit 0
+      ;;
+    *) printf '未知参数: %s\n' "$arg" >&2; exit 2 ;;
+  esac
+done
+
 remote_stop_group() {
   local name=$1
   local pattern=$2
@@ -105,7 +127,7 @@ else
     'ssh .* -L 8001:127\.0\.0\.1:8001 AnyaCoder@10\.126\.62\.90'
 fi
 
-printf '停止 Go2 服务...\n'
+printf '停止 Go2 临时辅助服务...\n'
 if ! ssh -o ConnectTimeout=5 "$GO2_HOST" true; then
   printf '错误: 无法 SSH 连接 %s；远端服务未清理\n' "$GO2_HOST" >&2
   exit 1
@@ -118,34 +140,26 @@ else
   "$SCRIPT_DIR/start_visual_jev_a4000.sh" --stop || true
 fi
 
-# 先从可视化开始，再按依赖顺序停止规划、bridge、LIO 和雷达驱动。
+# 辅助推理、可视化和旧 relay 不属于共享常驻导航链路。
 remote_stop_group "YOLO detection server" 'detection_http\.py'
 remote_stop_group "Monocular depth" 'mono_depth_server\.py'
 remote_stop_group "YOLO detector" '[y]olo_trt'
 remote_stop_group "RViz (Go2)" \
   'rviz2 .*default.*\.rviz|ros2 launch scan_planner rviz\.launch\.py'
-printf '保留 Go2 共享多客户端 Wi-Fi 桥，供其他工作站继续使用。\n'
 remote_stop_group "旧 Wi-Fi DDS relay" \
   'native_wifi_relay_cpp\.new --(source|wifi)'
-remote_stop_group "SCAN-Planner" \
-  'scan_planner_node|closed_loop_controller|open_loop_controller|go2_robot_state_publisher|cmd_vel_sport_bridge|scan_planner run\.launch\.py|cmd_vel_sport_bridge\.launch\.py'
-remote_stop_group "lio_bridge" \
-  'lio_bridge_node|lio_bridge fastlio_bridge\.launch\.py'
-if [[ "$SAVE_MAP_ON_STOP" == "1" ]]; then
-  printf '保存 FAST-LIO2 全局点云...\n'
-  remote_save_map || printf '  警告: /map_save 调用失败\n' >&2
-else
-  printf '跳过 FAST-LIO2 点云保存。\n'
-fi
-remote_stop_group "FAST-LIO2" \
-  'fastlio_mapping|fast_lio mapping\.launch\.py'
-remote_stop_group "Livox driver" \
-  'livox_ros_driver2_node|livox_ros_driver2 msg_MID360_launch\.py'
 
-# 清掉可能仍挂着的本地 SSH 启动包装进程，不匹配普通交互式 SSH。
-printf '清理工作站 SSH 启动包装...\n'
-go2_host_pattern=$(printf '%s' "$GO2_HOST" | sed 's/\./\\./g')
-ssh_pattern="^ssh .*${go2_host_pattern} .*(scan_planner|lio_bridge|fast_lio|fastlio|livox_ros_driver2)"
-stop_local_pgids "SSH launcher" "$ssh_pattern"
+if (( STOP_GO2_CORE == 1 )); then
+  printf '停止 Go2 常驻导航服务...\n'
+  if [[ "$SAVE_MAP_ON_STOP" == "1" ]]; then
+    printf '保存 FAST-LIO2 全局点云...\n'
+    remote_save_map || printf '  警告: /map_save 调用失败\n' >&2
+  fi
+  # shellcheck disable=SC2029
+  ssh "$GO2_HOST" "systemctl --user stop ${GO2_CORE_SERVICES[*]}" || \
+    printf '错误: Go2 常驻服务未能全部停止\n' >&2
+else
+  printf '保留 Go2 常驻导航服务；完整停止使用 %s --stop-go2。\n' "$0"
+fi
 
 printf '清理完成。\n'

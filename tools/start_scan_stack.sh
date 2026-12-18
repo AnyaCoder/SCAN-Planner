@@ -10,15 +10,11 @@ REMOTE_HOME=${SCAN_REMOTE_HOME:-/home/unitree}
 REMOTE_ROOT=${SCAN_REMOTE_ROOT:-$REMOTE_HOME/SCAN-Planner}
 REMOTE_GRAPH_WS=${SCAN_REMOTE_GRAPH_WS:-/unitree/module/graph_pid_ws}
 REMOTE_FASTLIO_WS=${SCAN_REMOTE_FASTLIO_WS:-$REMOTE_HOME/fastlio_ws}
-FASTLIO_CONFIG_DIR=${SCAN_FASTLIO_CONFIG_DIR:-$REMOTE_ROOT/src/planner/lio_bridge/config}
 REMOTE_AUTONOMY_WS=${SCAN_REMOTE_AUTONOMY_WS:-$REMOTE_HOME/autonomy_stack_go2}
 REMOTE_LOG_DIR=${SCAN_REMOTE_LOG_DIR:-/tmp/scan_planner_logs}
 LOCAL_LOG_DIR=${SCAN_LOCAL_LOG_DIR:-/tmp/scan_planner_local_logs}
 LOCAL_WS=${SCAN_LOCAL_WS:-$(cd -- "$SCRIPT_DIR/.." && pwd)}
 ROS_DOMAIN_ID=${SCAN_ROS_DOMAIN_ID:-0}
-NAVI_MODE=${SCAN_NAVI_MODE:-1}
-CAUTIOUS_MODE=${SCAN_CAUTIOUS_MODE:-1}
-KEYPOINTS_FILE=${SCAN_KEYPOINTS_FILE:-}
 CLICKED_WAYPOINTS_ENABLE=${SCAN_CLICKED_WAYPOINTS_ENABLE:-auto}
 CLICKED_WAYPOINTS_FILE=${SCAN_CLICKED_WAYPOINTS_FILE:-$LOCAL_WS/maps/clicked_waypoints.yaml}
 CLICKED_WAYPOINTS_Z=${SCAN_CLICKED_WAYPOINTS_Z:-0.4}
@@ -30,7 +26,6 @@ JEV_ENABLE=${SCAN_JEV_ENABLE:-${SCAN_JEV_NAVIGATION:-0}}
 PROFOCUS_ENABLE=${SCAN_PROFOCUS:-0}
 if [[ "$PROFOCUS_ENABLE" == "1" ]]; then
   VLM_ENABLE=0
-  NAVI_MODE=1
   CLICKED_WAYPOINTS_ENABLE=0
   export SCAN_PROFOCUS=1
 fi
@@ -205,14 +200,15 @@ EOF
 }
 
 wait_for_remote_log() {
-  local log=$1
+  local unit=$1
   local needle=$2
   local timeout_s=$3
   local body
   body=$(cat <<EOF
 deadline=\$((SECONDS + $timeout_s))
 while (( SECONDS < deadline )); do
-  if [[ -f $(printf '%q' "$log") ]] && grep -Fq -- $(printf '%q' "$needle") $(printf '%q' "$log"); then
+  if journalctl --user -u $(printf '%q' "$unit") -b --no-pager -o cat 2>/dev/null |
+      grep -Fq -- $(printf '%q' "$needle"); then
     exit 0
   fi
   sleep 1
@@ -223,28 +219,18 @@ EOF
   remote_run "$body"
 }
 
-wait_for_remote_port() {
-  local port=$1
-  local timeout_s=$2
+ensure_remote_core() {
   local body
   body=$(cat <<EOF
-deadline=\$((SECONDS + $timeout_s))
+systemctl --user start ${GO2_CORE_SERVICES[*]}
+deadline=\$((SECONDS + 20))
 while (( SECONDS < deadline )); do
-  if ss -ltnH 2>/dev/null | awk -v port=":$port" '\$4 ~ (port "$") {found=1} END {exit !found}'; then
+  if ss -ltnH 2>/dev/null | grep -Fq ":$BRIDGE_PORT "; then
     exit 0
   fi
   sleep 1
 done
 exit 1
-EOF
-)
-  remote_run "$body"
-}
-
-remote_wifi_bridge_pid() {
-  local body
-  body=$(cat <<EOF
-pgrep -f '[s]can_wifi_bridge[.]py --server .*--port $BRIDGE_PORT' | head -n 1 || true
 EOF
 )
   remote_run "$body"
@@ -264,25 +250,10 @@ wait_for_local_log() {
   return 1
 }
 
-show_remote_log() {
-  local log=$1
-  printf '\n--- %s ---\n' "$log" >&2
-  remote_run "tail -n 80 $(printf '%q' "$log") 2>/dev/null || true" >&2 || true
-}
-
-remote_stack_running() {
-  local body
-  body=$(cat <<'EOF'
-if pgrep -f 'native_wifi_relay_cpp\.new --(source|wifi)' >/dev/null 2>&1; then
-  exit 0
-fi
-if timeout 4 ros2 node list --no-daemon 2>/dev/null | grep -FxEq -- '/(scan_planner_node|lio_bridge|fastlio_mapping|livox_lidar_publisher)'; then
-  exit 0
-fi
-exit 1
-EOF
-)
-  remote_run "$body" >/dev/null 2>&1
+show_remote_unit() {
+  local unit=$1
+  printf '\n--- %s ---\n' "$unit" >&2
+  remote_run "journalctl --user -u $(printf '%q' "$unit") -n 80 --no-pager 2>/dev/null || true" >&2 || true
 }
 
 local_rviz_running() {
@@ -294,7 +265,7 @@ clicked_waypoints_enabled() {
   case "$CLICKED_WAYPOINTS_ENABLE" in
     1|true|on) return 0 ;;
     0|false|off) return 1 ;;
-    auto) [[ "$NAVI_MODE" == "1" ]] ;;
+    auto) return 0 ;;
     *)
       die "SCAN_CLICKED_WAYPOINTS_ENABLE 只能是 auto/1/0: $CLICKED_WAYPOINTS_ENABLE"
       ;;
@@ -332,6 +303,61 @@ check_dds_config() {
     printf '警告: %s 开启了 Wi-Fi 省电，TCP 延迟会抖动。建议:\n' "$local_iface" >&2
     printf '  nmcli connection modify <Go2连接名> 802-11-wireless.powersave 2 && nmcli connection up <Go2连接名>\n' >&2
   fi
+}
+
+go2_campus_state() {
+  ssh -o BatchMode=yes -o ConnectTimeout=5 "$GO2_HOST" 'bash -s' \
+    2>/dev/null <<'REMOTE' | tail -n 1
+set -u
+if ! ip -4 -o addr show dev wlan1 2>/dev/null | grep -q 'inet '; then
+  printf 'no-link\n'
+  exit 0
+fi
+code="$(curl --interface wlan1 --noproxy '*' --silent --show-error \
+  --connect-timeout 4 --max-time 8 -o /dev/null -w '%{http_code}' \
+  http://connectivitycheck.gstatic.com/generate_204 2>/dev/null)" || {
+  printf 'unreachable\n'
+  exit 0
+}
+if [ "$code" = '204' ]; then
+  printf 'online\n'
+else
+  printf 'unauthenticated\n'
+fi
+REMOTE
+}
+
+check_go2_campus_network() {
+  local state
+  if ! state="$(go2_campus_state)"; then
+    printf '警告: 无法检查 Go2 校园网状态；继续启动 Go2 热点链路。\n' >&2
+    return 0
+  fi
+  if [[ "$state" == "unauthenticated" || "$state" == "unreachable" ]]; then
+    printf 'Go2 校园网未认证，触发自动认证...\n'
+    ssh -o BatchMode=yes -o ConnectTimeout=5 "$GO2_HOST" \
+      'systemctl --user start --no-block bjtu-campus-portal.service >/dev/null 2>&1 || true
+       for _ in 1 2 3 4 5 6 7 8 9 10; do
+         systemctl --user is-active --quiet bjtu-campus-portal.service || exit 0
+         sleep 1
+       done' \
+      >/dev/null 2>&1 || true
+    state="$(go2_campus_state 2>/dev/null || printf 'unreachable')"
+  fi
+  case "$state" in
+    online)
+      printf 'Go2 校园网: 已连接并认证\n'
+      ;;
+    no-link)
+      printf '警告: Go2 wlan1 未连接校园网；SCAN 继续使用 Go2 热点。\n' >&2
+      ;;
+    unauthenticated)
+      printf '警告: Go2 校园网尚未认证；SCAN 继续使用 Go2 热点。\n' >&2
+      ;;
+    *)
+      printf '警告: Go2 wlan1 无法访问校园网；SCAN 继续使用 Go2 热点。\n' >&2
+      ;;
+  esac
 }
 
 check_local_workspace() {
@@ -377,12 +403,15 @@ for arg in "$@"; do
 
 在工作站运行。Go2 的 ROS/DDS 只走 eth0，工作站的 ROS/DDS 只走 lo；
 跨机可视化状态和 RViz 目标只通过 Wi-Fi 上的 TCP 桥传输（默认 9000）。
-默认拒绝覆盖已运行的服务；使用 --restart 会先清理两端服务和旧 Wi-Fi relay。
-navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，按 s/q 手动保存。
+Go2 的雷达、FAST-LIO2、lio_bridge、SCAN、速度桥和 Wi-Fi 桥由
+systemd --user 常驻；本脚本只幂等拉起缺失项，不重复启动已经健康的服务。
+默认拒绝覆盖已运行的工作站侧组件；使用 --restart 会先清理工作站侧组件。
+默认在独立终端打开 Publish Point 路径点记录器，按 s/q 手动保存。
+启动前会检查 Go2 校园网；未认证时尝试自动认证，仍不可用只告警，不阻断热点链路。
 本脚本不发送 1003 StopMove；停车使用遥控器或 StopMove。
 
 环境变量:
-  SCAN_CLICKED_WAYPOINTS_ENABLE=auto   auto/1/0，默认仅 navi_mode=1 启用
+  SCAN_CLICKED_WAYPOINTS_ENABLE=auto   auto/1/0，默认启用
   SCAN_CLICKED_WAYPOINTS_FILE=...      默认 <repo>/maps/clicked_waypoints.yaml
   SCAN_CLICKED_WAYPOINTS_Z=0.4         点击点未到达前使用的固定高度
   SCAN_CLICKED_WAYPOINTS_DRIVE=0       默认只记录；1 才会点选后立即发布目标
@@ -395,8 +424,6 @@ navi_mode=1 时默认在独立终端打开 Publish Point 路径点记录器，�
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
   SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 落点节点
   SCAN_JEV_ENABLE=0                    1/0，默认关闭 Jev 和 A4000 Visual Jev
-  SCAN_MISSION_ENABLE=1                1/0，是否启动长程任务状态机
-  SCAN_CAUTIOUS_MODE=1                 1/0，谨慎模式（0.4 m/s、0.3 m/s²），可在 RViz 切换
   SCAN_PROFOCUS=1                      使用 ProFocus 和对应的 RViz 审批
   SCAN_LOCAL_WS=...                    本地仓库根目录，默认从脚本位置推导
   SCAN_REMOTE_ROOT=...                 Go2 部署目录，默认 /home/unitree/SCAN-Planner
@@ -415,79 +442,45 @@ command -v ssh >/dev/null 2>&1 || die "找不到 ssh"
 
 ssh -o ConnectTimeout=5 "$GO2_HOST" true || die "无法 SSH 连接 $GO2_HOST"
 check_dds_config
-remote_run "ros2 daemon stop >/dev/null 2>&1 || true"
 # shellcheck disable=SC2029
 ssh "$GO2_HOST" \
   "mkdir -p $(printf '%q' "$REMOTE_ROOT/tools") $(printf '%q' "$REMOTE_ROOT/maps") $(printf '%q' "$REMOTE_ROOT/perception")"
 
 if (( restart == 1 )); then
-  printf '重启模式：无条件先停止两端已有服务...\n'
+  printf '重启模式：先停止工作站侧已有组件...\n'
   "$STOP_SCRIPT"
-elif remote_stack_running || local_rviz_running; then
-  die "检测到已有服务。先运行 stop_scan_stack.sh，或使用 --restart"
+elif local_rviz_running; then
+  die "检测到工作站侧已有组件。先运行 stop_scan_stack.sh，或使用 --restart"
 fi
 
 check_local_workspace
 CLEANUP_ON_FAILURE=1
 ros2 daemon stop >/dev/null 2>&1 || true
-scp -q "$SCRIPT_DIR/scan_wifi_bridge.py" \
-  "$GO2_HOST:$REMOTE_ROOT/tools/scan_wifi_bridge.py" || \
-  die "无法同步 Wi-Fi 桥到 Go2"
 
-printf '\n[1/8] 启动 Mid-360 驱动\n'
-start_remote livox "$REMOTE_GRAPH_WS" "ros2 launch livox_ros_driver2 msg_MID360_launch.py"
-wait_for_remote_topic /livox/lidar 20 || { show_remote_log "$REMOTE_LOG_DIR/livox.log"; die "Mid-360 未发布 /livox/lidar"; }
-wait_for_remote_topic /livox/imu 20 || { show_remote_log "$REMOTE_LOG_DIR/livox.log"; die "Mid-360 未发布 /livox/imu"; }
+printf '\n[1/5] 检查 Go2 校园网与常驻导航链路\n'
+check_go2_campus_network
+ensure_remote_core || { show_remote_unit go2-wifi-bridge.service; die "Go2 常驻导航服务未就绪"; }
+wait_for_remote_topic /livox/lidar 30 || { show_remote_unit go2-livox.service; die "Mid-360 未发布 /livox/lidar"; }
+wait_for_remote_topic /livox/imu 30 || { show_remote_unit go2-livox.service; die "Mid-360 未发布 /livox/imu"; }
+wait_for_remote_topic /Odometry 40 || { show_remote_unit go2-fastlio.service; die "FAST-LIO2 未发布 /Odometry"; }
+wait_for_remote_log go2-fastlio.service "Initialize the map kdtree" 30 || \
+  { show_remote_unit go2-fastlio.service; die "FAST-LIO2 地图初始化未完成"; }
+wait_for_remote_topic /LIO/odom_vehicle 30 || \
+  { show_remote_unit go2-lio-bridge.service; die "bridge 未发布 /LIO/odom_vehicle"; }
+wait_for_remote_topic /LIO/clouds_lidar 30 || \
+  { show_remote_unit go2-lio-bridge.service; die "bridge 未发布 /LIO/clouds_lidar"; }
+wait_for_remote_log go2-lio-bridge.service "rx/s odom=" 30 || \
+  { show_remote_unit go2-lio-bridge.service; die "bridge 未收到 LIO 数据"; }
+wait_for_remote_node /scan_planner_node 40 || \
+  { show_remote_unit go2-scan.service; die "SCAN-Planner 节点未启动"; }
+wait_for_remote_topic /grid_map/occupancy 40 || \
+  { show_remote_unit go2-scan.service; die "SCAN-Planner 未发布栅格地图"; }
+wait_for_remote_log go2-scan.service "wait for goal" 30 || \
+  { show_remote_unit go2-scan.service; die "SCAN-Planner 未进入等待目标状态"; }
+wait_for_remote_node /cmd_vel_sport_bridge 30 || \
+  { show_remote_unit go2-sport-bridge.service; die "cmd_vel_sport_bridge 未启动"; }
 
-printf '[2/8] 启动 FAST-LIO2\n'
-start_remote fastlio "$REMOTE_ROOT" \
-  "ros2 launch fast_lio mapping.launch.py rviz:=false config_path:=$(printf '%q' "$FASTLIO_CONFIG_DIR") config_file:=mid360_fastlio.yaml tf_topic:=/fastlio/tf"
-wait_for_remote_topic /Odometry 40 || { show_remote_log "$REMOTE_LOG_DIR/fastlio.log"; die "FAST-LIO2 未发布 /Odometry"; }
-wait_for_remote_log "$REMOTE_LOG_DIR/fastlio.log" "Initialize the map kdtree" 25 || \
-  { show_remote_log "$REMOTE_LOG_DIR/fastlio.log"; die "FAST-LIO2 地图初始化未完成"; }
-
-printf '[3/8] 启动 lio_bridge\n'
-start_remote bridge "$REMOTE_ROOT" "ros2 launch lio_bridge fastlio_bridge.launch.py"
-wait_for_remote_topic /LIO/odom_vehicle 25 || { show_remote_log "$REMOTE_LOG_DIR/bridge.log"; die "bridge 未发布 /LIO/odom_vehicle"; }
-wait_for_remote_topic /LIO/clouds_lidar 25 || { show_remote_log "$REMOTE_LOG_DIR/bridge.log"; die "bridge 未发布 /LIO/clouds_lidar"; }
-wait_for_remote_log "$REMOTE_LOG_DIR/bridge.log" "rx/s odom=" 25 || \
-  { show_remote_log "$REMOTE_LOG_DIR/bridge.log"; die "bridge 未收到 LIO 数据"; }
-
-printf '[4/8] 启动 SCAN-Planner\n'
-SCAN_KEYPOINTS_ARG=""
-if [[ -n "$KEYPOINTS_FILE" ]]; then
-  SCAN_KEYPOINTS_ARG="keypoints_file:=$KEYPOINTS_FILE"
-fi
-start_remote scan "$REMOTE_ROOT" \
-  "ros2 launch scan_planner run.launch.py is_real_world:=true navi_mode:=$NAVI_MODE cautious_mode:=$CAUTIOUS_MODE $SCAN_KEYPOINTS_ARG sensor_type:=lidar controller_mode:=closed_loop"
-wait_for_remote_node /scan_planner_node 35 || { show_remote_log "$REMOTE_LOG_DIR/scan.log"; die "SCAN-Planner 节点未启动"; }
-wait_for_remote_topic /grid_map/occupancy 35 || { show_remote_log "$REMOTE_LOG_DIR/scan.log"; die "SCAN-Planner 未发布栅格地图"; }
-wait_for_remote_log "$REMOTE_LOG_DIR/scan.log" "wait for goal" 25 || \
-  { show_remote_log "$REMOTE_LOG_DIR/scan.log"; die "SCAN-Planner 未进入等待目标状态"; }
-
-printf '[5/8] 启动 /cmd_vel -> Unitree Sport 直通桥\n'
-start_remote cmd_vel_sport "$REMOTE_ROOT" \
-  "ros2 launch cmd_vel_sport_bridge cmd_vel_sport_bridge.launch.py"
-wait_for_remote_node /cmd_vel_sport_bridge 25 || \
-  { show_remote_log "$REMOTE_LOG_DIR/cmd_vel_sport.log"; die "cmd_vel_sport_bridge 未启动"; }
-
-printf '[6/8] 启动 Wi-Fi TCP 状态桥\n'
-bridge_pid=$(remote_wifi_bridge_pid)
-if [[ -n "$bridge_pid" ]]; then
-  printf '复用 Go2 多客户端 TCP 桥（端口 %s，PID %s）\n' "$BRIDGE_PORT" "$bridge_pid"
-else
-  WIFI_BRIDGE_COMMAND="env -u SCAN_BRIDGE_ALLOW_CLIENT $REMOTE_PYTHON_EXECUTABLE $REMOTE_ROOT/tools/scan_wifi_bridge.py --server --bind 0.0.0.0 --port $BRIDGE_PORT"
-  start_remote wifi_bridge "$REMOTE_ROOT" "$WIFI_BRIDGE_COMMAND"
-  wait_for_remote_port "$BRIDGE_PORT" 25 || \
-    { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未监听端口 $BRIDGE_PORT"; }
-  bridge_pid=$(remote_wifi_bridge_pid)
-  if [[ -z "$bridge_pid" ]]; then
-    show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"
-    die "Go2 多客户端 TCP 桥未按配置启动"
-  fi
-  wait_for_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log" "listening on" 25 || \
-    { show_remote_log "$REMOTE_LOG_DIR/wifi_bridge.log"; die "Go2 TCP 桥未开始监听 $BRIDGE_PORT"; }
-fi
+printf '[2/5] 启动工作站 Wi-Fi TCP 客户端\n'
 start_local wifi_bridge \
   "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT"
 wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi timestamps:" 25 || \
@@ -495,6 +488,7 @@ wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi timestamps:" 25 || \
 wait_local_topic /tf 25 || die "本地 TCP 桥未发布 /tf"
 wait_local_topic /LIO/clouds_lidar 30 || die "本地 TCP 桥未转发 /LIO/clouds_lidar"
 wait_local_topic /grid_map/occupancy 30 || die "本地 TCP 桥未转发 /grid_map/occupancy"
+printf '[3/5] 启动工作站前置相机与可选感知\n'
 if (( CAMERA_ENABLED == 1 )); then
   front_camera_start "$LOCAL_WS" "$LOCAL_PYTHON_EXECUTABLE" "$SCRIPT_DIR" "$LOCAL_LOG_DIR"
   if wait_local_topic "$CAMERA_COMPRESSED_TOPIC" 8; then
@@ -559,7 +553,7 @@ if [[ "$PROFOCUS_ENABLE" == "1" ]]; then
   start_local profocus "${profocus_command% }"
   wait_local_topic /profocus/status 15 || die "ProFocus 未启动，请查看 $LOCAL_LOG_DIR/profocus.log"
 fi
-printf '\n[7/8] 打开 Publish Point 路径点记录器终端\n'
+printf '\n[4/5] 打开 Publish Point 路径点记录器终端\n'
 if clicked_waypoints_enabled; then
   recorder_args=(
     "$LOCAL_PYTHON_EXECUTABLE"
@@ -594,20 +588,20 @@ EOF
   }
   printf '路径点输出: %s（在记录器终端按 s 或 q 保存）\n' "$CLICKED_WAYPOINTS_FILE"
 else
-  printf '已跳过（SCAN_CLICKED_WAYPOINTS_ENABLE=%s, navi_mode=%s）\n' \
-    "$CLICKED_WAYPOINTS_ENABLE" "$NAVI_MODE"
+  printf '已跳过（SCAN_CLICKED_WAYPOINTS_ENABLE=%s）\n' \
+    "$CLICKED_WAYPOINTS_ENABLE"
 fi
 
-printf '\n[8/8] 打开工作站 RViz\n'
+printf '\n[5/5] 打开工作站 RViz\n'
 export VISUAL_JEV_HOST VISUAL_JEV_PORT GO2_WIFI_HOST
 export SCAN_CAMERA_URL=$CAMERA_URL
 printf '启动完成。远端日志:\n'
-printf '  ssh %s tail -f %s/{livox,fastlio,bridge,scan,cmd_vel_sport}.log\n' "$GO2_HOST" "$REMOTE_LOG_DIR"
+printf '  ssh %s journalctl --user -f -u go2-scan.service -u go2-lio-bridge.service -u go2-fastlio.service\n' "$GO2_HOST"
 printf '本地 TCP 桥日志: %s/wifi_bridge.log\n' "$LOCAL_LOG_DIR"
 if clicked_waypoints_enabled; then
   printf '路径点记录器日志: %s/clicked_waypoints.log\n' "$LOCAL_LOG_DIR"
 fi
-printf '关闭 RViz 不会停止 Go2 服务；停止全部服务: %s\n\n' "$STOP_SCRIPT"
+printf '关闭 RViz 不会停止 Go2 服务；停止工作站侧组件: %s\n\n' "$STOP_SCRIPT"
 printf '仅重开 RViz: %s\n\n' "$SCRIPT_DIR/restart_rviz.sh"
 
 CLEANUP_ON_FAILURE=0

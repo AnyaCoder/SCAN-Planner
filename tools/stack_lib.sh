@@ -12,6 +12,19 @@ else
 fi
 GO2_HOST=${GO2_HOST:-unitree@$GO2_WIFI_HOST}
 
+# Shared resident navigation chain. Start scripts add missing units; stop
+# scripts leave this chain intact unless explicitly asked to stop the robot.
+# shellcheck disable=SC2034
+GO2_CORE_SERVICES=(
+  go2-l1.service
+  go2-livox.service
+  go2-fastlio.service
+  go2-lio-bridge.service
+  go2-scan.service
+  go2-sport-bridge.service
+  go2-wifi-bridge.service
+)
+
 start_llama_tunnel() {
   local log_dir=$1
   local host=${SCAN_LLAMA_SSH_HOST:-AnyaCoder@10.126.62.90}
