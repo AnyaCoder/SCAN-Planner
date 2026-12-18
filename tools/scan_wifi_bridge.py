@@ -39,7 +39,6 @@ from std_msgs.msg import Bool, Float32, String
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker
 
-
 MAGIC = b"SCWB"
 VERSION = 3
 FLAG_ZLIB = 1
@@ -133,6 +132,60 @@ DOWNLINK = [
 ]
 
 TYPE_MAP = {topic.type_name: topic.message_cls for topic in UPLINK + DOWNLINK}
+HEAVY_TOPIC_NAMES = frozenset(
+    topic.name for topic in UPLINK if topic.message_cls is PointCloud2
+)
+SCAN_RVIZ_TOPICS = frozenset(
+    {
+        "/robot_description",
+        "/tf",
+        "/tf_static",
+        "/LIO/odom_vehicle",
+        BATTERY_TOPIC,
+        "/planning/navigation_status",
+        "/LIO/clouds_lidar",
+        "/grid_map/occupancy",
+        "/grid_map/occupancy_inflate",
+        "/grid_map/sliding_map_bbox",
+        "/goal_point",
+        "/self_inflation",
+        "/global_list",
+        "/optimal_list",
+        "/quad_0/path",
+    }
+)
+RELOCALIZATION_TOPICS = frozenset(
+    {
+        "/robot_description",
+        "/tf",
+        "/tf_static",
+        "/LIO/odom_vehicle",
+        "/LIO/odom_imu",
+        "/LIO/relocalized/odom_vehicle",
+        "/LIO/clouds_lidar",
+        "/relocalization/map",
+        "/relocalization/status",
+        "/relocalization/fitness",
+        "/grid_map/occupancy",
+        "/goal_point",
+        "/optimal_list",
+        "/quad_0/path",
+    }
+)
+TOPIC_PROFILES = {
+    "rviz": SCAN_RVIZ_TOPICS,
+    "relocalization": RELOCALIZATION_TOPICS,
+}
+
+
+def is_heavy_topic(topic):
+    return topic in HEAVY_TOPIC_NAMES
+
+
+EncodedFrame = collections.namedtuple(
+    "EncodedFrame",
+    ("topic", "wire", "heavy"),
+)
 
 
 def make_qos(profile):
@@ -225,31 +278,48 @@ class ClientSession:
         self.subscriptions = subscriptions
         self.stop_event = threading.Event()
         self._condition = threading.Condition()
-        self._pending = collections.OrderedDict()
+        self._fast_pending = collections.OrderedDict()
+        self._heavy_pending = collections.OrderedDict()
+        self._fast_burst = 0
+        self._fast_burst_limit = 8
         self._writer = None
         self.sent = 0
 
     def accepts(self, topic):
         return self.subscriptions is None or topic in self.subscriptions
 
-    def offer(self, item):
-        topic = item[0]
-        if not self.accepts(topic):
+    def offer(self, frame):
+        if not self.accepts(frame.topic):
             return
         with self._condition:
             if self.stop_event.is_set():
                 return
-            self._pending[topic] = item
-            self._pending.move_to_end(topic)
+            pending = (
+                self._heavy_pending if frame.heavy else self._fast_pending
+            )
+            pending[frame.topic] = frame
+            pending.move_to_end(frame.topic)
             self._condition.notify()
 
     def pop(self, timeout):
         with self._condition:
-            if not self._pending and not self.stop_event.is_set():
+            if (
+                not self._fast_pending
+                and not self._heavy_pending
+                and not self.stop_event.is_set()
+            ):
                 self._condition.wait(timeout)
-            if not self._pending:
+            if not self._fast_pending and not self._heavy_pending:
                 return None
-            return self._pending.popitem(last=False)[1]
+            send_fast = bool(self._fast_pending) and (
+                not self._heavy_pending
+                or self._fast_burst < self._fast_burst_limit
+            )
+            if send_fast:
+                self._fast_burst += 1
+                return self._fast_pending.popitem(last=False)[1]
+            self._fast_burst = 0
+            return self._heavy_pending.popitem(last=False)[1]
 
     def start(self):
         self._writer = threading.Thread(
@@ -265,7 +335,7 @@ class ClientSession:
             if item is None:
                 continue
             try:
-                self.conn.sendall(encode_frame(*item))
+                self.conn.sendall(item.wire)
                 self.sent += 1
             except (BrokenPipeError, ConnectionResetError, OSError):
                 break
@@ -274,29 +344,62 @@ class ClientSession:
     def close(self):
         self.stop_event.set()
         with self._condition:
-            self._pending.clear()
+            self._fast_pending.clear()
+            self._heavy_pending.clear()
             self._condition.notify_all()
 
 
 class FrameStore:
     SNAPSHOT_MAX_AGE = 2.0
 
-    def __init__(self):
+    def __init__(self, known_topics=()):
         self._lock = threading.Lock()
         self._latest = collections.OrderedDict()
         self._sessions = set()
+        self._known_topics = frozenset(known_topics)
+        self._topic_clients = {}
 
     def wants(self, topic):
         with self._lock:
-            return any(session.accepts(topic) for session in self._sessions)
+            return self._topic_clients.get(topic, 0) > 0
 
     def add_client(self, session):
         with self._lock:
+            if session in self._sessions:
+                return set()
             self._sessions.add(session)
+            topics = (
+                self._known_topics
+                if session.subscriptions is None
+                else session.subscriptions & self._known_topics
+            )
+            added = set()
+            for topic in topics:
+                count = self._topic_clients.get(topic, 0)
+                if count == 0:
+                    added.add(topic)
+                self._topic_clients[topic] = count + 1
+            return added
 
     def remove_client(self, session):
         with self._lock:
+            if session not in self._sessions:
+                return set()
             self._sessions.discard(session)
+            topics = (
+                self._known_topics
+                if session.subscriptions is None
+                else session.subscriptions & self._known_topics
+            )
+            removed = set()
+            for topic in topics:
+                count = self._topic_clients.get(topic, 0)
+                if count <= 1:
+                    self._topic_clients.pop(topic, None)
+                    removed.add(topic)
+                else:
+                    self._topic_clients[topic] = count - 1
+            return removed
 
     def snapshot(self, session):
         now = time.monotonic()
@@ -305,18 +408,18 @@ class FrameStore:
         return [
             item
             for timestamp, item, persistent in items
-            if session.accepts(item[0])
+            if session.accepts(item.topic)
             and (persistent or now - timestamp <= self.SNAPSHOT_MAX_AGE)
         ]
 
-    def push(self, item, persistent=False):
-        topic = item[0]
+    def push(self, frame, persistent=False):
+        topic = frame.topic
         with self._lock:
-            self._latest[topic] = (time.monotonic(), item, persistent)
+            self._latest[topic] = (time.monotonic(), frame, persistent)
             self._latest.move_to_end(topic)
             sessions = tuple(self._sessions)
         for session in sessions:
-            session.offer(item)
+            session.offer(frame)
 
 
 def clock_frame(topic, value):
@@ -361,9 +464,13 @@ def synchronize_clock(conn):
 class ServerNode(Node):
     def __init__(self):
         super().__init__("scan_wifi_state_server")
-        self.store = FrameStore()
+        self._uplink_specs = {topic.name: topic for topic in UPLINK}
+        self.store = FrameStore(self._uplink_specs)
         self.last_emit = {}
         self._persistent_payloads = {}
+        self._subscription_lock = threading.RLock()
+        self._callback_group = ReentrantCallbackGroup()
+        self._uplink_subscriptions = {}
         self.battery_spec = next(
             topic for topic in UPLINK if topic.name == BATTERY_TOPIC
         )
@@ -375,25 +482,67 @@ class ServerNode(Node):
             topic.name: self.create_publisher(topic.message_cls, topic.name, make_qos("reliable"))
             for topic in DOWNLINK
         }
-
-        for topic in UPLINK:
-            if topic.name == BATTERY_TOPIC:
-                continue
-            group = ReentrantCallbackGroup()
-            self.create_subscription(
-                topic.message_cls,
-                topic.name,
-                lambda msg, spec=topic: self.on_uplink(spec, msg),
-                make_qos(topic.profile),
-                callback_group=group,
-                raw=topic.message_cls is not Marker,
-            )
         threading.Thread(
             target=self.battery_loop,
             name="go2-battery-poller",
             daemon=True,
         ).start()
-        self.get_logger().info("SCAN Wi-Fi state server ready")
+        self.get_logger().info(
+            "SCAN Wi-Fi state server ready (lazy uplink subscriptions)"
+        )
+
+    def activate_subscriptions(self, topics):
+        activate = sorted(
+            topic
+            for topic in topics
+            if topic != BATTERY_TOPIC and topic in self._uplink_specs
+        )
+        if not activate:
+            return
+        with self._subscription_lock:
+            for name in activate:
+                if name in self._uplink_subscriptions:
+                    continue
+                spec = self._uplink_specs[name]
+                self._uplink_subscriptions[name] = self.create_subscription(
+                    spec.message_cls,
+                    spec.name,
+                    lambda payload, topic=spec: self.on_uplink(topic, payload),
+                    make_qos(spec.profile),
+                    callback_group=self._callback_group,
+                    raw=True,
+                )
+        self.get_logger().info(
+            "active uplink subscriptions: %s" % ", ".join(activate)
+        )
+
+    def register_client(self, session):
+        with self._subscription_lock:
+            added = self.store.add_client(session)
+            self.activate_subscriptions(added)
+
+    def unregister_client(self, session):
+        with self._subscription_lock:
+            released = self.store.remove_client(session)
+            self.deactivate_subscriptions(released)
+
+    def deactivate_subscriptions(self, topics):
+        release = sorted(
+            topic
+            for topic in topics
+            if topic != BATTERY_TOPIC
+        )
+        if not release:
+            return
+        with self._subscription_lock:
+            for name in release:
+                subscription = self._uplink_subscriptions.pop(name, None)
+                if subscription is not None:
+                    self.destroy_subscription(subscription)
+                    self.last_emit.pop(name, None)
+        self.get_logger().info(
+            "released uplink subscriptions: %s" % ", ".join(release)
+        )
 
     def battery_loop(self):
         while not self._battery_stop.is_set() and rclpy.ok():
@@ -435,13 +584,17 @@ class ServerNode(Node):
                 if self._persistent_payloads.get(spec.name) == payload:
                     return
                 self._persistent_payloads[spec.name] = payload
-            item = (
+            frame = EncodedFrame(
                 spec.name,
-                spec.type_name,
-                payload,
-                spec.compress,
+                encode_frame(
+                    spec.name,
+                    spec.type_name,
+                    payload,
+                    spec.compress,
+                ),
+                is_heavy_topic(spec.name),
             )
-            self.store.push(item, persistent)
+            self.store.push(frame, persistent)
         except Exception:
             self.get_logger().error("serialize failed for %s\n%s" % (spec.name, traceback.format_exc()))
 
@@ -490,15 +643,9 @@ def serve_connection(conn, peer, node):
             "all" if subscriptions is None else len(subscriptions),
         )
     )
-    try:
-        for item in node.store.snapshot(session):
-            conn.sendall(encode_frame(*item))
-            session.sent += 1
-    except (BrokenPipeError, ConnectionResetError, OSError):
-        conn.close()
-        return
-
-    node.store.add_client(session)
+    for frame in node.store.snapshot(session):
+        session.offer(frame)
+    node.register_client(session)
     session.start()
     try:
         conn.settimeout(30.0)
@@ -517,7 +664,7 @@ def serve_connection(conn, peer, node):
                 % (peer, traceback.format_exc())
             )
     finally:
-        node.store.remove_client(session)
+        node.unregister_client(session)
         session.close()
         try:
             conn.shutdown(socket.SHUT_RDWR)
@@ -640,7 +787,7 @@ class ClientNode(Node):
     def enqueue_uplink(self, frame):
         queue = (
             self._heavy_queue
-            if frame[0] == "/grid_map/occupancy_inflate"
+            if is_heavy_topic(frame[0])
             else self._fast_queue
         )
         queue.put(frame)
@@ -709,10 +856,13 @@ class ClientNode(Node):
 
 
 def parse_topic_filter(value):
+    value = value.strip()
     if not value or value == "all":
         return None
     if value == "none":
         return set()
+    if value in TOPIC_PROFILES:
+        return set(TOPIC_PROFILES[value])
     return {item.strip() for item in value.split(",") if item.strip()}
 
 
@@ -750,7 +900,7 @@ def run_client(args):
                 continue
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            conn.settimeout(10.0)
+            conn.settimeout(30.0)
             node.get_logger().info("connected to Go2 Wi-Fi bridge %s:%d" % (args.host, args.port))
             try:
                 while rclpy.ok():
@@ -808,10 +958,10 @@ def main():
     parser.add_argument("--allow-client", default="", help=argparse.SUPPRESS)
     parser.add_argument(
         "--topics",
-        default="",
+        default="rviz",
         help=(
-            "client uplink topic filter: comma-separated names, "
-            "'all' (default), or 'none'"
+            "client uplink topic profile: rviz (default), relocalization, "
+            "all, none, or comma-separated topic names"
         ),
     )
     parser.add_argument("--compress", action="store_true")

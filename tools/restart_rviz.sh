@@ -26,7 +26,7 @@ start_bridge() {
   mkdir -p "$LOCAL_LOG_DIR"
   printf '启动本地 TCP 客户端...\n'
   setsid -f bash -c \
-    "cd $(printf '%q' "$LOCAL_WS") && exec $(printf '%q' "$PYTHON_EXECUTABLE") $(printf '%q' "$SCRIPT_DIR/scan_wifi_bridge.py") --client --host $(printf '%q' "$GO2_WIFI_HOST") --port $(printf '%q' "$BRIDGE_PORT")" \
+    "cd $(printf '%q' "$LOCAL_WS") && exec $(printf '%q' "$PYTHON_EXECUTABLE") $(printf '%q' "$SCRIPT_DIR/scan_wifi_bridge.py") --client --host $(printf '%q' "$GO2_WIFI_HOST") --port $(printf '%q' "$BRIDGE_PORT") --topics rviz" \
     >"$BRIDGE_LOG" 2>&1 </dev/null
 }
 

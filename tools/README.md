@@ -110,9 +110,13 @@ for other connected workstations; each station stops only its local client.
 Each client can limit the uplink topics it receives:
 
 ```bash
-# Full SCAN visualization, the default
+# Standard SCAN RViz visualization, the default
 python3 tools/scan_wifi_bridge.py \
-  --client --host 192.168.76.1 --port 9000
+  --client --host 192.168.76.1 --port 9000 --topics rviz
+
+# Relocalization tooling
+python3 tools/scan_wifi_bridge.py \
+  --client --host 192.168.76.1 --port 9000 --topics relocalization
 
 # Point cloud and pose only
 python3 tools/scan_wifi_bridge.py \
@@ -124,10 +128,11 @@ python3 tools/scan_wifi_bridge.py \
   --client --host 192.168.76.1 --port 9000 --topics none
 ```
 
-The filter is negotiated during the session handshake. Topics not requested by
-any connected client are skipped before serialization. The bridge protocol
-version is bumped whenever this handshake changes; all machines must be
-updated together.
+The filter is negotiated during the session handshake. `rviz` is the default;
+`relocalization`, `all`, `none`, and comma-separated topic lists are also
+accepted. Topics not requested by any connected client are not subscribed on
+Go2. The bridge protocol version is bumped whenever this handshake changes; all
+machines must be updated together.
 Global compression is off by default. `/grid_map/occupancy_inflate` is always
 compressed per-topic and limited to 1 Hz because a raw frame is about 3.9 MB;
 use global `--compress` only on a severely bandwidth-limited link.

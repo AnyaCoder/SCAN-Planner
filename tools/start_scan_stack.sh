@@ -467,7 +467,7 @@ printf 'Go2 导航链路已就绪\n'
 
 printf '[2/5] 启动工作站 Wi-Fi TCP 客户端\n'
 start_local wifi_bridge \
-  "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT"
+  "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT --topics rviz"
 wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi timestamps:" 25 || \
   { tail -n 80 "$LOCAL_LOG_DIR/wifi_bridge.log" >&2 2>/dev/null || true; die "工作站 TCP 桥未连上 Go2"; }
 wait_local_topics 30 /tf /LIO/clouds_lidar /grid_map/occupancy || \
