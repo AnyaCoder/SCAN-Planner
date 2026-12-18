@@ -16,6 +16,7 @@
 *.mcap
 /debug/pointcloud_views/
 /debug/calibration/
+/debug/maps/
 /debug/visual_jev/
 
 # Local perception models and runtime environments

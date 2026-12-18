@@ -8,7 +8,7 @@ debug/
   tools/             calibration, point-cloud capture, and VLM snapshot helpers
   pointcloud_views/  on-demand camera/top-down snapshots (ignored by Git)
   calibration/       calibration reports and overlays (ignored by Git)
-  maps/              sample/debug point-cloud maps
+  maps/              local sample/debug point-cloud maps (ignored by Git)
 ```
 
 Normal stack startup, stopping, control, networking, and ROS services remain in
