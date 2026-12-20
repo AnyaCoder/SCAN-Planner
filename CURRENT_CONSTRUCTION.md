@@ -1,6 +1,6 @@
 # 当前施工：长程任务导航
 
-更新日期：2026-12-18
+更新日期：2026-12-20
 
 当前可运行的自动导航入口是“Jev 快慢导航”。Jev 负责从程序生成的
 `HIT/MID` 地面点中选点，程序负责反投影并把点交给 SCAN，VLM 负责管理子任务、
@@ -39,6 +39,57 @@ Go2 的 `go2-l1`、`go2-livox`、`go2-fastlio`、`go2-lio-bridge`、`go2-scan`�
 `start_scan_stack.sh` 和 Astra `tools/start-astra` 都只幂等启动缺失的
 systemd 单元，不再上传桥脚本或通过 SSH 重复拉起节点。`stop_scan_stack.sh`
 默认只停工作站侧组件；只有显式 `--stop-go2` 才会停 Go2 常驻服务。
+
+## FAST-LIO2 + SC-PGO 回环定位
+
+定位链路调整为：
+
+```text
+Livox -> FAST-LIO2 -> lio_sc_pgo -> lio_bridge -> SCAN-Planner
+```
+
+`lio_sc_pgo` 在 FAST-LIO2 后增加关键帧、Scan Context 候选检索、PCL
+point-to-point ICP 几何验证和 GTSAM 固定滞后位姿图优化。
+`tools/install_gtsam_foxy.sh` 安装 GTSAM 4.2.0 及其 unstable 库。
+FAST-LIO2 仍负责高频局部里程计；SC-PGO 只修正重访造成的累计漂移，
+不负责挽救已经发散的局部匹配。
+
+节点输出：
+
+- `/LIO/pgo/odom`：按 FAST-LIO2 帧率输出修正后的连续位姿；
+- `/LIO/pgo/health`：输入新鲜度；
+- `/LIO/pgo/pose_reset_epoch`：回环修正跳变纪元；
+- `/LIO/pgo/status`：关键帧、回环和重置状态；
+- `/LIO/pgo/loop_markers`：已接受回环边的 RViz 可视化。
+
+`lio_bridge` 以 `/LIO/pgo/odom` 和 `/cloud_registered_body` 为输入，保留
+原有 L1 融合、坐标系转换和速度估计。bridge 增加输入健康组合与看门狗，
+只在位姿有限、幅值合理、输入新鲜且没有未声明跳变时发布
+`/LIO/odom_vehicle`、`/LIO/odom_imu` 和 `/LIO/clouds_lidar`。SC-PGO 回环
+修正先发布重置纪元；bridge 清空速度估计后再接受新坐标系的位姿。
+
+SCAN 增加两条安全约束：
+
+- `/LIO/health=false` 时立即取消当前目标、拒绝新目标，并停止用旧位姿规划；
+- `/LIO/pose_reset_epoch` 变化时先取消执行，等新位姿下连续 0.4 秒位移不超过
+  4 cm 后，再清空局部占据栅格、轨迹和旧目标，等待重新观察。
+
+FAST-LIO2 增加 `fast_lio_health_gate.patch`：迭代更新没有任何有效点时返回
+失败，跳过里程计、TF、当前帧点云和 `map_incremental()`，并发布
+`/fastlio/valid=false`。这切断“无有效点 -> IMU 继续递推 -> 错误点继续进地图”
+的正反馈。
+
+`lio_sc_pgo` 使用 Scan Context 的 ring-key KD-tree 候选和 sector-key 角度
+候选；只有 PCL ICP 收敛且 fitness 不超过阈值时才提交回环。回环因子使用
+Cauchy robust noise，位姿图由 GTSAM `IncrementalFixedLagSmoother` 求解。
+候选搜索与 ICP 在独立工作线程执行，GTSAM 状态更新与连续里程计输出由状态
+互斥锁串行保护。历史窗口受 `max_keyframes` 限制，旧的原始点云、描述子和
+GTSAM 变量同步退出窗口。
+
+已用公开的 hdl_graph_slam `hdl_501_filtered.bag` 与 KISS-ICP 输出回放验证：
+473 帧输入、55 个关键帧，产生 11 条通过回环并拒绝位姿图冲突候选，473 帧
+修正里程计全部转发。该 bag 不包含真值轨迹，只能验证数据流和回环筛选，
+不能计算 ATE/RPE。Go2 真机部署与带真值的长期跑图验收在完成同步后执行。
 
 ## Go2 校园网自动认证
 
