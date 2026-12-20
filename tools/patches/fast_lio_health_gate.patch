@@ -1,0 +1,111 @@
+diff --git a/include/IKFoM_toolkit/esekfom/esekfom.hpp b/include/IKFoM_toolkit/esekfom/esekfom.hpp
+index 7547584..118d93e 100755
+--- a/include/IKFoM_toolkit/esekfom/esekfom.hpp
++++ b/include/IKFoM_toolkit/esekfom/esekfom.hpp
+@@ -1616,7 +1616,7 @@ public:
+ 	}
+ 	
+ 	//iterated error state EKF update modified for one specific system.
+-	void update_iterated_dyn_share_modified(double R, double &solve_time) {
++	bool update_iterated_dyn_share_modified(double R, double &solve_time) {
+ 		
+ 		dyn_share_datastruct<scalar_type> dyn_share;
+ 		dyn_share.valid = true;
+@@ -1924,10 +1924,11 @@ public:
+ 					P_ = L_ - K_x.template block<n, 12>(0, 0) * P_.template block<12, n>(0, 0);
+ 				//}
+ 				solve_time += omp_get_wtime() - solve_start;
+-				return;
++				return true;
+ 			}
+ 			solve_time += omp_get_wtime() - solve_start;
+ 		}
++		return false;
+ 	}
+ 
+ 	void change_x(state &input_state)
+diff --git a/src/laserMapping.cpp b/src/laserMapping.cpp
+index 5170968..cddaa2d 100644
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -56,6 +56,7 @@
+ #include <pcl/io/pcd_io.h>
+ #include <sensor_msgs/msg/point_cloud2.hpp>
+ #include <sensor_msgs/msg/imu.hpp>
++#include <std_msgs/msg/bool.hpp>
+ #include <std_srvs/srv/trigger.hpp>
+ #include <tf2_ros/transform_broadcaster.h>
+ #include <geometry_msgs/msg/transform_stamped.hpp>
+@@ -941,6 +942,11 @@ public:
+         pubLaserCloudMap_ = this->create_publisher<sensor_msgs::msg::PointCloud2>("/Laser_map", 20);
+         pubOdomAftMapped_ = this->create_publisher<nav_msgs::msg::Odometry>("/Odometry", 20);
+         pubPath_ = this->create_publisher<nav_msgs::msg::Path>("/path", 20);
++        pubHealth_ = this->create_publisher<std_msgs::msg::Bool>(
++            "/fastlio/valid", rclcpp::QoS(1).reliable().transient_local());
++        std_msgs::msg::Bool initial_health;
++        initial_health.data = false;
++        pubHealth_->publish(initial_health);
+         tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+ 
+         //------------------------------------------------------------------------------------------------------
+@@ -963,6 +969,13 @@ public:
+     }
+ 
+ private:
++    void publish_health(bool valid)
++    {
++        std_msgs::msg::Bool message;
++        message.data = valid;
++        pubHealth_->publish(message);
++    }
++
+     void timer_callback()
+     {
+         if(sync_packages(Measures))
+@@ -1007,6 +1020,7 @@ private:
+             /*** initialize the map kdtree ***/
+             if(ikdtree.Root_Node == nullptr)
+             {
++                publish_health(false);
+                 RCLCPP_INFO(this->get_logger(), "Initialize the map kdtree");
+                 if(feats_down_size > 5)
+                 {
+@@ -1028,7 +1042,10 @@ private:
+             /*** ICP and iterated Kalman filter update ***/
+             if (feats_down_size < 5)
+             {
+-                RCLCPP_WARN(this->get_logger(), "No point, skip this scan!\n");
++                publish_health(false);
++                RCLCPP_WARN_THROTTLE(
++                    this->get_logger(), *this->get_clock(), 1000,
++                    "No point, skip this scan!\n");
+                 return;
+             }
+             
+@@ -1057,7 +1074,17 @@ private:
+             /*** iterated state estimation ***/
+             double t_update_start = omp_get_wtime();
+             double solve_H_time = 0;
+-            kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
++            const bool valid_update =
++                kf.update_iterated_dyn_share_modified(LASER_POINT_COV, solve_H_time);
++            if (!valid_update)
++            {
++                publish_health(false);
++                RCLCPP_WARN_THROTTLE(
++                    this->get_logger(), *this->get_clock(), 1000,
++                    "No effective points for the FAST-LIO update; pose/map output paused");
++                return;
++            }
++            publish_health(true);
+             state_point = kf.get_x();
+             euler_cur = SO3ToEuler(state_point.rot);
+             pos_lid = state_point.pos + state_point.rot * state_point.offset_T_L_I;
+@@ -1143,6 +1170,7 @@ private:
+     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pubLaserCloudMap_;
+     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pubOdomAftMapped_;
+     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pubPath_;
++    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr pubHealth_;
+     rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr sub_imu_;
+     rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr sub_pcl_pc_;
+     rclcpp::Subscription<livox_ros_driver2::msg::CustomMsg>::SharedPtr sub_pcl_livox_;

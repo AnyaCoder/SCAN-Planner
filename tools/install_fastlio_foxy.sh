@@ -10,6 +10,7 @@ PATCHES=(
   "$PATCH_DIR/fast_lio_tf_remap.patch"
   "$PATCH_DIR/fast_lio_gravity_alignment.patch"
   "$PATCH_DIR/fast_lio_dense_map_save.patch"
+  "$PATCH_DIR/fast_lio_health_gate.patch"
 )
 UPSTREAM="https://github.com/hku-mars/FAST_LIO.git"
 COMMIT="a4743b095409588842a5b30ddfa27e29d2f99164"
@@ -21,11 +22,13 @@ if [[ ! -f /opt/ros/foxy/setup.bash ]]; then
 fi
 
 # shellcheck disable=SC1091
+set +u
 source /opt/ros/foxy/setup.bash
 if [[ -f "$GRAPH_WS/install/local_setup.bash" ]]; then
   # shellcheck disable=SC1090,SC1091
   source "$GRAPH_WS/install/local_setup.bash"
 fi
+set -u
 
 mkdir -p "$WS/src"
 if [[ ! -d "$SRC" ]]; then

@@ -17,6 +17,8 @@
 #include "rclcpp/rclcpp.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/point_cloud2_iterator.hpp"
+#include "std_msgs/msg/bool.hpp"
+#include "std_msgs/msg/u_int64.hpp"
 #include "tf2/LinearMath/Quaternion.h"
 #include "tf2/LinearMath/Vector3.h"
 #include "tf2_ros/transform_broadcaster.h"
@@ -94,6 +96,12 @@ public:
   }
 
   const std::array<double, 3> & velocity() const { return velocity_; }
+  void reset()
+  {
+    samples_.clear();
+    velocity_ = {0.0, 0.0, 0.0};
+  }
+
   double speedNorm() const
   {
     return std::sqrt(
@@ -129,6 +137,14 @@ public:
     odom_topic_ = declare_parameter<std::string>("odom_topic", "/Odometry");
     cloud_topic_ = declare_parameter<std::string>(
         "cloud_topic", "/cloud_registered_body");
+    input_health_topic_ = declare_parameter<std::string>(
+        "input_health_topic", "");
+    input_pose_reset_topic_ = declare_parameter<std::string>(
+        "input_pose_reset_topic", "/LIO/pgo/pose_reset_epoch");
+    output_health_topic_ = declare_parameter<std::string>(
+        "output_health_topic", "/LIO/health");
+    output_pose_reset_topic_ = declare_parameter<std::string>(
+        "output_pose_reset_topic", "/LIO/pose_reset_epoch");
     secondary_cloud_enabled_ = declare_parameter<bool>("secondary_cloud_enabled", true);
     secondary_cloud_topic_ = declare_parameter<std::string>(
         "secondary_cloud_topic", "/utlidar/cloud_base");
@@ -157,6 +173,10 @@ public:
     max_velocity_ = declare_parameter<double>("max_velocity", 2.0);
     velocity_deadband_ = declare_parameter<double>("velocity_deadband", 0.12);
     max_timestamp_gap_sec_ = declare_parameter<double>("max_timestamp_gap_sec", 0.25);
+    health_timeout_sec_ = declare_parameter<double>("health_timeout_sec", 0.6);
+    max_pose_magnitude_m_ = declare_parameter<double>("max_pose_magnitude_m", 1000.0);
+    max_step_distance_m_ = declare_parameter<double>("max_step_distance_m", 3.0);
+    max_step_speed_mps_ = declare_parameter<double>("max_step_speed_mps", 4.0);
     const auto alignment_x = declare_parameter<double>("world_alignment_x", 0.0);
     const auto alignment_y = declare_parameter<double>("world_alignment_y", 0.0);
     const auto alignment_z = declare_parameter<double>("world_alignment_z", 0.0);
@@ -173,6 +193,11 @@ public:
       throw std::invalid_argument("cloud_min_z must be smaller than cloud_max_z");
     if (secondary_cloud_max_age_ <= 0.0)
       throw std::invalid_argument("secondary_cloud_max_age must be positive");
+    if (health_timeout_sec_ <= 0.0 || max_pose_magnitude_m_ <= 0.0 ||
+      max_step_distance_m_ <= 0.0 || max_step_speed_mps_ <= 0.0)
+    {
+      throw std::invalid_argument("LIO health and discontinuity limits must be positive");
+    }
     world_alignment_ = tf2::Quaternion(
       alignment_x, alignment_y, alignment_z, alignment_w);
     if (!std::isfinite(world_alignment_.length()) || world_alignment_.length() < 1e-9) {
@@ -189,6 +214,9 @@ public:
     const auto secondary_cloud_input_qos = rclcpp::QoS(rclcpp::KeepLast(2)).reliable();
     const auto odom_output_qos = rclcpp::QoS(rclcpp::KeepLast(20)).best_effort();
     const auto cloud_output_qos = rclcpp::QoS(rclcpp::KeepLast(5)).best_effort();
+    const auto reset_input_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable();
+    const auto reset_output_qos = rclcpp::QoS(1).reliable().transient_local();
+    const auto health_output_qos = rclcpp::QoS(1).reliable().transient_local();
 
     odom_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
     cloud_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::Reentrant);
@@ -206,6 +234,20 @@ public:
         odom_topic_, odom_input_qos,
         [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) { onOdom(msg); },
         odom_options);
+    if (!input_health_topic_.empty()) {
+      input_health_enabled_.store(true, std::memory_order_relaxed);
+      input_health_ok_.store(false, std::memory_order_relaxed);
+      input_health_sub_ = create_subscription<std_msgs::msg::Bool>(
+          input_health_topic_, rclcpp::QoS(rclcpp::KeepLast(1)).reliable(),
+          [this](std_msgs::msg::Bool::ConstSharedPtr msg) {
+            input_health_ok_.store(msg->data, std::memory_order_relaxed);
+          });
+    }
+    input_pose_reset_sub_ = create_subscription<std_msgs::msg::UInt64>(
+        input_pose_reset_topic_, reset_input_qos,
+        [this](std_msgs::msg::UInt64::ConstSharedPtr msg) {
+          onInputPoseReset(msg);
+        });
     cloud_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
         cloud_topic_, cloud_input_qos,
         [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) { onCloud(msg); },
@@ -225,18 +267,32 @@ public:
         output_imu_topic_, odom_output_qos);
     cloud_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
         output_cloud_topic_, cloud_output_qos);
+    output_health_pub_ = create_publisher<std_msgs::msg::Bool>(
+        output_health_topic_, health_output_qos);
+    output_pose_reset_pub_ = create_publisher<std_msgs::msg::UInt64>(
+        output_pose_reset_topic_, reset_output_qos);
+
+    std_msgs::msg::Bool initial_health;
+    initial_health.data = false;
+    output_health_pub_->publish(initial_health);
+    std_msgs::msg::UInt64 initial_reset;
+    initial_reset.data = 0;
+    output_pose_reset_pub_->publish(initial_reset);
 
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     stats_timer_ = create_wall_timer(
         std::chrono::seconds(1), [this]() { logStats(); });
+    health_timer_ = create_wall_timer(
+        std::chrono::milliseconds(100), [this]() { updateHealth(); });
 
     RCLCPP_INFO(
         get_logger(),
         "LIO bridge ready: odom=%s, cloud=%s, secondary_cloud=%s, "
-        "output frame=%s child=%s, "
+        "input health=%s, output frame=%s child=%s, "
         "world alignment=(%.6f, %.6f, %.6f, %.6f)",
         odom_topic_.c_str(), cloud_topic_.c_str(),
         secondary_cloud_enabled_ ? secondary_cloud_topic_.c_str() : "disabled",
+        input_health_topic_.empty() ? "watchdog-only" : input_health_topic_.c_str(),
         output_frame_id_.c_str(), output_child_frame_id_.c_str(),
         world_alignment_.x(), world_alignment_.y(), world_alignment_.z(),
         world_alignment_.w());
@@ -252,6 +308,60 @@ public:
   }
 
 private:
+  bool sourceFresh() const
+  {
+    const double last = last_valid_odom_receive_sec_.load(std::memory_order_relaxed);
+    return last > 0.0 && now().seconds() - last <= health_timeout_sec_;
+  }
+
+  bool outputHealthy() const
+  {
+    return pose_quality_ok_.load(std::memory_order_relaxed) &&
+           sourceFresh() &&
+           (!input_health_enabled_.load(std::memory_order_relaxed) ||
+            input_health_ok_.load(std::memory_order_relaxed));
+  }
+
+  void updateHealth()
+  {
+    const bool healthy = outputHealthy();
+    const bool previous = output_healthy_.exchange(healthy, std::memory_order_acq_rel);
+    std_msgs::msg::Bool message;
+    message.data = healthy;
+    output_health_pub_->publish(message);
+    if (healthy != previous) {
+      if (healthy) {
+        RCLCPP_INFO(get_logger(), "LIO health restored");
+      } else {
+        RCLCPP_WARN(get_logger(), "LIO health lost; SCAN LIO outputs are paused");
+      }
+    }
+  }
+
+  void onInputPoseReset(const std_msgs::msg::UInt64::ConstSharedPtr & msg)
+  {
+    std::uint64_t output_epoch = 0;
+    {
+      std::lock_guard<std::mutex> lock(pose_state_mutex_);
+      if (msg->data == last_input_pose_reset_epoch_) {
+        return;
+      }
+      last_input_pose_reset_epoch_ = msg->data;
+      accept_pose_after_reset_ = true;
+      velocity_estimator_.reset();
+      have_last_accepted_pose_ = false;
+      output_epoch = ++output_pose_reset_epoch_;
+    }
+    std_msgs::msg::UInt64 output;
+    output.data = output_epoch;
+    output_pose_reset_pub_->publish(output);
+    RCLCPP_INFO(
+      get_logger(),
+      "Accepted LIO pose reset epoch %llu -> output epoch %llu",
+      static_cast<unsigned long long>(msg->data),
+      static_cast<unsigned long long>(output_epoch));
+  }
+
   void fillOutputOdometry(
     const nav_msgs::msg::Odometry & input,
     nav_msgs::msg::Odometry & output) const
@@ -317,14 +427,83 @@ private:
           msg->header.frame_id.c_str(), msg->child_frame_id.c_str());
     }
 
+    if (input_health_enabled_.load(std::memory_order_relaxed) &&
+      !input_health_ok_.load(std::memory_order_relaxed))
+    {
+      rejected_unhealthy_odom_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+
     double stamp = stampSeconds(msg->header.stamp);
     if (stamp <= 0.0) stamp = now().seconds();
-    velocity_estimator_.update(
-      stamp, msg->pose.pose.position.x, msg->pose.pose.position.y,
-      msg->pose.pose.position.z);
+    if (!std::isfinite(msg->pose.pose.position.x) ||
+      !std::isfinite(msg->pose.pose.position.y) ||
+      !std::isfinite(msg->pose.pose.position.z) ||
+      !std::isfinite(msg->pose.pose.orientation.x) ||
+      !std::isfinite(msg->pose.pose.orientation.y) ||
+      !std::isfinite(msg->pose.pose.orientation.z) ||
+      !std::isfinite(msg->pose.pose.orientation.w))
+    {
+      pose_quality_ok_.store(false, std::memory_order_relaxed);
+      rejected_invalid_odom_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+    const double magnitude = std::sqrt(
+      msg->pose.pose.position.x * msg->pose.pose.position.x +
+      msg->pose.pose.position.y * msg->pose.pose.position.y +
+      msg->pose.pose.position.z * msg->pose.pose.position.z);
+    if (magnitude > max_pose_magnitude_m_) {
+      pose_quality_ok_.store(false, std::memory_order_relaxed);
+      rejected_invalid_odom_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
 
     nav_msgs::msg::Odometry sensor_output;
-    fillOutputOdometry(*msg, sensor_output);
+    std::uint64_t resume_reset_epoch = 0;
+    {
+      std::lock_guard<std::mutex> lock(pose_state_mutex_);
+      const double x = msg->pose.pose.position.x;
+      const double y = msg->pose.pose.position.y;
+      const double z = msg->pose.pose.position.z;
+      const double previous_receive =
+        last_valid_odom_receive_sec_.load(std::memory_order_relaxed);
+      const double current_receive = now().seconds();
+      if (!accept_pose_after_reset_ && have_last_accepted_pose_ &&
+        previous_receive > 0.0 &&
+        current_receive - previous_receive > health_timeout_sec_)
+      {
+        have_last_accepted_pose_ = false;
+        velocity_estimator_.reset();
+        accept_pose_after_reset_ = true;
+        resume_reset_epoch = ++output_pose_reset_epoch_;
+      }
+      if (!accept_pose_after_reset_ && have_last_accepted_pose_) {
+        const double dt = stamp - last_accepted_stamp_sec_;
+        const double dx = x - last_accepted_position_[0];
+        const double dy = y - last_accepted_position_[1];
+        const double dz = z - last_accepted_position_[2];
+        const double step = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const double speed = dt > 1e-6 ? step / dt : std::numeric_limits<double>::infinity();
+        if (step > max_step_distance_m_ || speed > max_step_speed_mps_) {
+          pose_quality_ok_.store(false, std::memory_order_relaxed);
+          rejected_pose_jumps_.fetch_add(1, std::memory_order_relaxed);
+          return;
+        }
+      }
+      if (accept_pose_after_reset_) {
+        velocity_estimator_.reset();
+        accept_pose_after_reset_ = false;
+      } else {
+        velocity_estimator_.update(stamp, x, y, z);
+      }
+      last_accepted_position_ = {x, y, z};
+      last_accepted_stamp_sec_ = stamp;
+      have_last_accepted_pose_ = true;
+      pose_quality_ok_.store(true, std::memory_order_relaxed);
+      last_valid_odom_receive_sec_.store(
+        current_receive, std::memory_order_relaxed);
+      fillOutputOdometry(*msg, sensor_output);
+    }
 
     tf2::Quaternion sensor_rotation(
       sensor_output.pose.pose.orientation.x, sensor_output.pose.pose.orientation.y,
@@ -346,6 +525,16 @@ private:
 
     nav_msgs::msg::Odometry vehicle_output;
     fillVehicleOdometry(sensor_output, imu_to_base, vehicle_output);
+    if (resume_reset_epoch > 0)
+    {
+      std_msgs::msg::UInt64 reset;
+      reset.data = resume_reset_epoch;
+      output_pose_reset_pub_->publish(reset);
+      RCLCPP_WARN(
+        get_logger(),
+        "LIO input resumed after a health timeout; emitted pose reset epoch %llu",
+        static_cast<unsigned long long>(resume_reset_epoch));
+    }
     vehicle_pub_->publish(vehicle_output);
     imu_pub_->publish(sensor_output);
     velocity_norm_.store(velocity_estimator_.speedNorm());
@@ -389,6 +578,10 @@ private:
 
   void onCloud(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & msg)
   {
+    if (!outputHealthy()) {
+      rejected_unhealthy_clouds_.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
     sensor_msgs::msg::PointCloud2 fused;
     sensor_msgs::msg::PointCloud2 filtered;
     const sensor_msgs::msg::PointCloud2 * output = msg.get();
@@ -648,11 +841,26 @@ private:
         get_logger(),
         "rx/s odom=%llu cloud=%llu secondary_cloud=%llu | "
         "tx/s vehicle=%llu imu=%llu cloud=%llu | "
+        "healthy=%s accepted_resets=%llu rejected_unhealthy_odom=%llu "
+        "rejected_invalid_odom=%llu rejected_pose_jumps=%llu "
+        "rejected_unhealthy_clouds=%llu | "
         "cloud_frame=%s points=%llu secondary_points=%llu stale_secondary=%llu",
         static_cast<unsigned long long>(odom), static_cast<unsigned long long>(cloud),
         static_cast<unsigned long long>(secondary_cloud),
         static_cast<unsigned long long>(vehicle_tx), static_cast<unsigned long long>(imu_tx),
-        static_cast<unsigned long long>(cloud_tx), cloud_frame.c_str(),
+        static_cast<unsigned long long>(cloud_tx),
+        output_healthy_.load(std::memory_order_relaxed) ? "true" : "false",
+        static_cast<unsigned long long>(
+          output_pose_reset_epoch_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+          rejected_unhealthy_odom_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+          rejected_invalid_odom_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+          rejected_pose_jumps_.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(
+          rejected_unhealthy_clouds_.load(std::memory_order_relaxed)),
+        cloud_frame.c_str(),
         static_cast<unsigned long long>(cloud_points),
         static_cast<unsigned long long>(
           secondary_points_merged_.load(std::memory_order_relaxed)),
@@ -664,6 +872,10 @@ private:
 
   std::string odom_topic_;
   std::string cloud_topic_;
+  std::string input_health_topic_;
+  std::string input_pose_reset_topic_;
+  std::string output_health_topic_;
+  std::string output_pose_reset_topic_;
   bool secondary_cloud_enabled_;
   std::string secondary_cloud_topic_;
   double secondary_cloud_max_age_;
@@ -684,24 +896,39 @@ private:
   double max_velocity_;
   double velocity_deadband_;
   double max_timestamp_gap_sec_;
+  double health_timeout_sec_;
+  double max_pose_magnitude_m_;
+  double max_step_distance_m_;
+  double max_step_speed_mps_;
   tf2::Quaternion world_alignment_;
   bool align_base_on_start_;
   tf2::Quaternion imu_to_base_;
   bool base_alignment_ready_ = false;
   std::mutex base_alignment_mutex_;
   VelocityEstimator velocity_estimator_;
+  std::mutex pose_state_mutex_;
+  bool have_last_accepted_pose_ = false;
+  bool accept_pose_after_reset_ = false;
+  std::array<double, 3> last_accepted_position_{0.0, 0.0, 0.0};
+  double last_accepted_stamp_sec_ = 0.0;
+  std::uint64_t last_input_pose_reset_epoch_ = 0;
 
   rclcpp::CallbackGroup::SharedPtr odom_callback_group_;
   rclcpp::CallbackGroup::SharedPtr cloud_callback_group_;
   rclcpp::CallbackGroup::SharedPtr secondary_cloud_callback_group_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr input_health_sub_;
+  rclcpp::Subscription<std_msgs::msg::UInt64>::SharedPtr input_pose_reset_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr secondary_cloud_sub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr vehicle_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr imu_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_pub_;
+  rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr output_health_pub_;
+  rclcpp::Publisher<std_msgs::msg::UInt64>::SharedPtr output_pose_reset_pub_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   rclcpp::TimerBase::SharedPtr stats_timer_;
+  rclcpp::TimerBase::SharedPtr health_timer_;
 
   std::atomic<uint64_t> odom_rx_{0};
   std::atomic<uint64_t> cloud_rx_{0};
@@ -712,6 +939,16 @@ private:
   std::atomic<uint64_t> odom_imu_tx_{0};
   std::atomic<uint64_t> cloud_tx_{0};
   std::atomic<double> velocity_norm_{0.0};
+  std::atomic<double> last_valid_odom_receive_sec_{0.0};
+  std::atomic<bool> input_health_enabled_{false};
+  std::atomic<bool> input_health_ok_{true};
+  std::atomic<bool> pose_quality_ok_{false};
+  std::atomic<bool> output_healthy_{false};
+  std::atomic<std::uint64_t> output_pose_reset_epoch_{0};
+  std::atomic<std::uint64_t> rejected_unhealthy_odom_{0};
+  std::atomic<std::uint64_t> rejected_invalid_odom_{0};
+  std::atomic<std::uint64_t> rejected_pose_jumps_{0};
+  std::atomic<std::uint64_t> rejected_unhealthy_clouds_{0};
   std::atomic<bool> odom_seen_{false};
   std::atomic<bool> cloud_seen_{false};
   std::atomic<bool> secondary_cloud_seen_{false};

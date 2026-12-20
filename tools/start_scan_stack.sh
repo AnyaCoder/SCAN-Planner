@@ -182,7 +182,7 @@ topics_ok=0
 while (( SECONDS < deadline )); do
   topics=\$(timeout 5 ros2 topic list --no-daemon --spin-time 1 2>/dev/null) || topics=
   missing_topic=0
-  for topic in /livox/lidar /livox/imu /Odometry /LIO/odom_vehicle /LIO/clouds_lidar /grid_map/occupancy /tf; do
+  for topic in /livox/lidar /livox/imu /Odometry /LIO/pgo/odom /LIO/odom_vehicle /LIO/clouds_lidar /grid_map/occupancy /tf; do
     printf '%s\n' "\$topics" | grep -Fxq -- "\$topic" || { missing_topic=1; break; }
   done
   if (( missing_topic == 0 )); then
@@ -197,6 +197,7 @@ while (( SECONDS < deadline )); do
   missing_log=0
   for spec in \
     "go2-fastlio.service|Initialize the map kdtree" \
+    "go2-lio-pgo.service|SC-PGO ready" \
     "go2-lio-bridge.service|rx/s odom=" \
     "go2-scan.service|wait for goal" \
     "go2-sport-bridge.service|Direct bridge ready"; do
@@ -458,6 +459,7 @@ ensure_remote_core || { show_remote_unit go2-wifi-bridge.service; die "Go2 常�
 wait_for_remote_runtime 40 || {
   show_remote_unit go2-livox.service
   show_remote_unit go2-fastlio.service
+  show_remote_unit go2-lio-pgo.service
   show_remote_unit go2-lio-bridge.service
   show_remote_unit go2-scan.service
   show_remote_unit go2-sport-bridge.service
@@ -580,7 +582,7 @@ printf '\n[5/5] 打开工作站 RViz\n'
 export VISUAL_JEV_HOST VISUAL_JEV_PORT GO2_WIFI_HOST
 export SCAN_CAMERA_URL=$CAMERA_URL
 printf '启动完成。远端日志:\n'
-printf '  ssh %s journalctl --user-unit go2-scan.service --user-unit go2-lio-bridge.service --user-unit go2-fastlio.service -f\n' "$GO2_HOST"
+printf '  ssh %s journalctl --user-unit go2-scan.service --user-unit go2-lio-bridge.service --user-unit go2-lio-pgo.service --user-unit go2-fastlio.service -f\n' "$GO2_HOST"
 printf '本地 TCP 桥日志: %s/wifi_bridge.log\n' "$LOCAL_LOG_DIR"
 if clicked_waypoints_enabled; then
   printf '路径点记录器日志: %s/clicked_waypoints.log\n' "$LOCAL_LOG_DIR"

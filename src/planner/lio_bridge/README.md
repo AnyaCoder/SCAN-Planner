@@ -1,18 +1,22 @@
 # lio_bridge
 
-FAST-LIO2 到 SCAN-Planner 的 C++ ROS 2 适配器。
+FAST-LIO2/SC-PGO 到 SCAN-Planner 的 C++ ROS 2 适配器。
 
 ## 输入
 
-- `/Odometry`
+- `/LIO/pgo/odom`（兼容直接输入 `/Odometry`）
 - `/cloud_registered_body`
 - `/utlidar/cloud_base`（Go2 原生 LiDAR，默认融合）
+- `/LIO/pgo/health`（SC-PGO 模式）
+- `/LIO/pgo/pose_reset_epoch`
 
 ## 输出
 
 - `/LIO/odom_vehicle`
 - `/LIO/odom_imu`
 - `/LIO/clouds_lidar`
+- `/LIO/health`
+- `/LIO/pose_reset_epoch`
 
 ```bash
 source /opt/ros/foxy/setup.bash
@@ -22,10 +26,23 @@ source install/local_setup.bash
 export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
 export CYCLONEDDS_URI=file:///home/unitree/.config/ros2/cyclonedds.xml
 
-ros2 launch lio_bridge fastlio_bridge.launch.py
+ros2 launch lio_bridge fastlio_bridge.launch.py \
+  odom_topic:=/LIO/pgo/odom \
+  input_health_topic:=/LIO/pgo/health
 ```
 
 FAST-LIO 的 `/Odometry` 只有约 10 Hz，且原始 twist 不适合作为控制反馈。bridge 会保留连续位姿，从位置差分重新估计线速度，并设置速度窗口、死区、跳变检测和最大速度保护。
+
+`lio_bridge` 只在上游健康、输入新鲜、位姿有限且没有超限跳变时发布
+`/LIO/odom_vehicle`、`/LIO/odom_imu` 和 `/LIO/clouds_lidar`。连续
+`health_timeout_sec`（默认 0.6 s）没有有效里程计时发布
+`/LIO/health=false`，SCAN 会立即取消当前目标。
+
+SC-PGO 回环修正先通过 `/LIO/pgo/pose_reset_epoch` 通知 bridge。bridge
+清空速度估计和上一帧位姿，发布递增的 `/LIO/pose_reset_epoch` 后才接受
+新坐标系下的里程计。SCAN 收到纪元变化后先停车，确认稳定，再清空局部地图。
+直接使用原始 `/Odometry` 时可以不传 `input_health_topic`，但 watchdog 仍然
+生效。
 
 `/Odometry` 只订阅一次；bridge 从同一位姿生成传感器系的 `/LIO/odom_imu` 和底盘系的 `/LIO/odom_vehicle`，不再为已经废弃的 LIO-SAM 双话题路径保留重复订阅和估计器。
 

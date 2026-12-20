@@ -80,7 +80,7 @@ On Go2:
 ```bash
 systemctl --user enable --now \
   go2-l1.service go2-livox.service go2-fastlio.service \
-  go2-lio-bridge.service go2-scan.service go2-sport-bridge.service \
+  go2-lio-pgo.service go2-lio-bridge.service go2-scan.service go2-sport-bridge.service \
   go2-wifi-bridge.service
 ```
 

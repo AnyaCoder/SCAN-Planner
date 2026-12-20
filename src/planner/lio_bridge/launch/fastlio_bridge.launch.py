@@ -14,6 +14,17 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument("output_frame_id", default_value="world"),
         DeclareLaunchArgument("output_child_frame_id", default_value="base"),
+        DeclareLaunchArgument("odom_topic", default_value="/Odometry"),
+        DeclareLaunchArgument("input_health_topic", default_value=""),
+        DeclareLaunchArgument(
+            "input_pose_reset_topic", default_value="/LIO/pgo/pose_reset_epoch"),
+        DeclareLaunchArgument("output_health_topic", default_value="/LIO/health"),
+        DeclareLaunchArgument(
+            "output_pose_reset_topic", default_value="/LIO/pose_reset_epoch"),
+        DeclareLaunchArgument("health_timeout_sec", default_value="0.6"),
+        DeclareLaunchArgument("max_pose_magnitude_m", default_value="1000.0"),
+        DeclareLaunchArgument("max_step_distance_m", default_value="3.0"),
+        DeclareLaunchArgument("max_step_speed_mps", default_value="4.0"),
         DeclareLaunchArgument("velocity_window_sec", default_value="1.0"),
         DeclareLaunchArgument("velocity_deadband", default_value="0.12"),
         DeclareLaunchArgument("max_velocity", default_value="2.0"),
@@ -36,8 +47,19 @@ def generate_launch_description():
             parameters=[
                 bridge_config,
                 {
-                    "odom_topic": "/Odometry",
+                    "odom_topic": LaunchConfiguration("odom_topic"),
                     "cloud_topic": "/cloud_registered_body",
+                    "input_health_topic": LaunchConfiguration("input_health_topic"),
+                    "input_pose_reset_topic": LaunchConfiguration(
+                        "input_pose_reset_topic"),
+                    "output_health_topic": LaunchConfiguration("output_health_topic"),
+                    "output_pose_reset_topic": LaunchConfiguration(
+                        "output_pose_reset_topic"),
+                    "health_timeout_sec": LaunchConfiguration("health_timeout_sec"),
+                    "max_pose_magnitude_m": LaunchConfiguration(
+                        "max_pose_magnitude_m"),
+                    "max_step_distance_m": LaunchConfiguration("max_step_distance_m"),
+                    "max_step_speed_mps": LaunchConfiguration("max_step_speed_mps"),
                     "secondary_cloud_enabled": LaunchConfiguration(
                         "secondary_cloud_enabled"),
                     "secondary_cloud_topic": LaunchConfiguration(
