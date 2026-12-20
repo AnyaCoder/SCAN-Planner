@@ -146,6 +146,15 @@ namespace scan_planner
     odom_sub_ = node_->create_subscription<nav_msgs::msg::Odometry>(
         "body_pose", rclcpp::SensorDataQoS(),
         std::bind(&SCANReplanFSM::odometryCallback, this, std::placeholders::_1));
+    lio_health_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
+        "/LIO/health", rclcpp::QoS(1).reliable().transient_local(),
+        std::bind(&SCANReplanFSM::lioHealthCallback, this, std::placeholders::_1));
+    lio_pose_reset_epoch_sub_ =
+        node_->create_subscription<std_msgs::msg::UInt64>(
+            "/LIO/pose_reset_epoch", rclcpp::QoS(1).reliable().transient_local(),
+            std::bind(
+                &SCANReplanFSM::lioPoseResetEpochCallback, this,
+                std::placeholders::_1));
     go2_execution_frozen_sub_ = node_->create_subscription<std_msgs::msg::Bool>(
         "planning/go2_execution_frozen", 10,
         std::bind(&SCANReplanFSM::go2ExecutionFrozenCallback, this, std::placeholders::_1));
@@ -228,6 +237,17 @@ namespace scan_planner
       return;
 
     const std::string goal_id = goalIdFromStamp(msg->header.stamp);
+    if (!lio_healthy_ || lio_pose_reset_pending_)
+    {
+      const char *reason = !lio_healthy_ ?
+                           "LIO localization is unhealthy" :
+                           "LIO pose reset is settling";
+      RCLCPP_WARN(node_->get_logger(), "Reject goal: %s", reason);
+      if (mission)
+        publishNavigationStatus("plan_rejected", reason, goal_id);
+      return;
+    }
+
     if (mission_goal_)
     {
       if (mission)
@@ -559,6 +579,18 @@ namespace scan_planner
     odom_orient_.y() = msg->pose.pose.orientation.y;
     odom_orient_.z() = msg->pose.pose.orientation.z;
 
+    if (lio_pose_reset_pending_)
+    {
+      const double sample_time = node_->now().seconds();
+      if (!pose_reset_position_samples_.empty() &&
+          (pose_reset_position_samples_.back().second - odom_pos_).norm() > 0.015)
+        pose_reset_position_samples_.clear();
+      pose_reset_position_samples_.emplace_back(sample_time, odom_pos_);
+      while (!pose_reset_position_samples_.empty() &&
+             sample_time - pose_reset_position_samples_.front().first > 1.0)
+        pose_reset_position_samples_.pop_front();
+    }
+
     have_odom_ = true;
     last_odom_at_ = node_->now();
     publishSelfInflationMarker();
@@ -567,6 +599,114 @@ namespace scan_planner
       preset_started_ = true;
       planGlobalTrajbyGivenWps();
     }
+  }
+
+  void SCANReplanFSM::lioHealthCallback(
+    std_msgs::msg::Bool::ConstSharedPtr msg)
+  {
+    if (!msg)
+      return;
+    const bool was_healthy = lio_healthy_;
+    lio_healthy_ = msg->data;
+    if (!lio_healthy_ && was_healthy)
+    {
+      RCLCPP_WARN(
+          node_->get_logger(),
+          "LIO health lost; cancelling the active SCAN target");
+      std_msgs::msg::Bool cancel;
+      cancel.data = true;
+      if (cancel_execution_pub_)
+        cancel_execution_pub_->publish(cancel);
+
+      if (mission_goal_ && !navigation_goal_id_.empty())
+        publishNavigationStatus(
+            "plan_failed", "FAST-LIO/SC-PGO localization became unhealthy");
+
+      have_target_ = have_new_target_ = trigger_ = false;
+      active_waypoints_.clear();
+      mission_goal_ = mission_turn_ = false;
+      navigation_goal_id_.clear();
+      navigation_requested_xy_.setZero();
+      replan_fail_count_ = 0;
+      recovery_attempts_ = 0;
+      pose_reset_position_samples_.clear();
+      resetMissionLoopMonitor();
+      changeFSMExecState(WAIT_TARGET, "LIO_UNHEALTHY");
+    }
+    else if (lio_healthy_ && !was_healthy)
+    {
+      RCLCPP_INFO(node_->get_logger(), "LIO health restored; waiting for a new target");
+    }
+  }
+
+  void SCANReplanFSM::lioPoseResetEpochCallback(
+    std_msgs::msg::UInt64::ConstSharedPtr msg)
+  {
+    if (!msg)
+      return;
+    if (!lio_pose_reset_epoch_seen_)
+    {
+      lio_pose_reset_epoch_seen_ = true;
+      last_lio_pose_reset_epoch_ = msg->data;
+      return;
+    }
+    if (msg->data == last_lio_pose_reset_epoch_)
+      return;
+    last_lio_pose_reset_epoch_ = msg->data;
+
+    lio_pose_reset_pending_ = true;
+    pose_reset_position_samples_.clear();
+    std_msgs::msg::Bool cancel;
+    cancel.data = true;
+    if (cancel_execution_pub_)
+      cancel_execution_pub_->publish(cancel);
+
+    if (mission_goal_ && !navigation_goal_id_.empty())
+      publishNavigationStatus(
+          "plan_failed", "LIO pose reset after loop-closure correction");
+
+    have_target_ = have_new_target_ = trigger_ = false;
+    active_waypoints_.clear();
+    mission_goal_ = mission_turn_ = false;
+    navigation_goal_id_.clear();
+    navigation_requested_xy_.setZero();
+    replan_fail_count_ = 0;
+    recovery_attempts_ = 0;
+    resetMissionLoopMonitor();
+    changeFSMExecState(WAIT_TARGET, "LIO_POSE_RESET");
+    RCLCPP_WARN(
+        node_->get_logger(),
+        "LIO pose reset epoch %llu received; stopping before clearing the local map",
+        static_cast<unsigned long long>(msg->data));
+  }
+
+  void SCANReplanFSM::tryCompleteLioPoseReset()
+  {
+    if (!lio_pose_reset_pending_ || !lio_healthy_ || !have_odom_ ||
+        pose_reset_position_samples_.size() < 2)
+      return;
+
+    const double now_sec = node_->now().seconds();
+    const double settled_for =
+        now_sec - pose_reset_position_samples_.front().first;
+    const Eigen::Vector3d reference =
+        pose_reset_position_samples_.front().second;
+    double maximum_offset = 0.0;
+    for (const auto & sample : pose_reset_position_samples_)
+      maximum_offset = std::max(maximum_offset, (sample.second - reference).norm());
+
+    if (settled_for < 0.4 || maximum_offset > 0.04)
+      return;
+
+    planner_manager_->resetAfterPoseReset();
+    odom_vel_.setZero();
+    pose_reset_position_samples_.clear();
+    lio_pose_reset_pending_ = false;
+    RCLCPP_INFO(
+        node_->get_logger(),
+        "Robot settled after LIO pose reset; cleared the local map and released the old goal");
+    changeFSMExecState(WAIT_TARGET, "LIO_RESET_READY");
+    publishSelfInflationMarker();
   }
 
   void SCANReplanFSM::go2ExecutionFrozenCallback(std_msgs::msg::Bool::ConstSharedPtr msg)
@@ -680,6 +820,14 @@ namespace scan_planner
 
   void SCANReplanFSM::execFSMCallback()
   {
+    if (lio_pose_reset_pending_)
+    {
+      tryCompleteLioPoseReset();
+      return;
+    }
+    if (!lio_healthy_)
+      return;
+
     if (mission_turn_)
     {
       const auto now = node_->now();
@@ -1423,6 +1571,8 @@ namespace scan_planner
 
   void SCANReplanFSM::checkCollisionCallback()
   {
+    if (!lio_healthy_ || lio_pose_reset_pending_)
+      return;
     updateLocalTrajTimeFreeze();
 
     LocalTrajData *info = &planner_manager_->local_data_;
