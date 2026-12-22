@@ -21,7 +21,7 @@ CLICKED_WAYPOINTS_Z=${SCAN_CLICKED_WAYPOINTS_Z:-0.4}
 CLICKED_WAYPOINTS_DRIVE=${SCAN_CLICKED_WAYPOINTS_DRIVE:-0}
 YOLO_ENABLE=${SCAN_YOLO_ENABLE:-0}
 SEMANTIC_ENABLE=${SCAN_SEMANTIC_ENABLE:-0}
-VLM_ENABLE=${SCAN_VLM_ENABLE:-1}
+VLM_ENABLE=${SCAN_VLM_ENABLE:-0}
 JEV_ENABLE=${SCAN_JEV_ENABLE:-${SCAN_JEV_NAVIGATION:-0}}
 PROFOCUS_ENABLE=${SCAN_PROFOCUS:-0}
 if [[ "$PROFOCUS_ENABLE" == "1" ]]; then
@@ -418,7 +418,7 @@ systemd --user 常驻；本脚本只幂等拉起缺失项，不重复启动已�
   SCAN_OVERLAY_WIDTH=0                 组合画面输出宽度；0 表示保持 1280x720
   SCAN_SEMANTIC_ENABLE=0               1/0，是否启动 SegFormer-B0 室内语义分割
   SCAN_SEMANTIC_FPS=5                  Go2 TensorRT 语义推理和更新频率
-  SCAN_VLM_ENABLE=1                    1/0，默认随完整栈启动 VLM 落点节点
+  SCAN_VLM_ENABLE=0                    1/0，默认关闭 VLM 落点节点
   SCAN_JEV_ENABLE=0                    1/0，默认关闭 Jev 和 A4000 Visual Jev
   SCAN_PROFOCUS=1                      使用 ProFocus 和对应的 RViz 审批
   SCAN_LOCAL_WS=...                    本地仓库根目录，默认从脚本位置推导
@@ -468,8 +468,12 @@ wait_for_remote_runtime 40 || {
 printf 'Go2 导航链路已就绪\n'
 
 printf '[2/5] 启动工作站 Wi-Fi TCP 客户端\n'
+RVIZ_TOPICS=rviz
+if systemctl --user is-active --quiet astra-cloud-bridge.service 2>/dev/null; then
+  RVIZ_TOPICS=rviz_extra
+fi
 start_local wifi_bridge \
-  "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT --topics rviz"
+  "$LOCAL_PYTHON_EXECUTABLE $SCRIPT_DIR/scan_wifi_bridge.py --client --host $GO2_WIFI_HOST --port $BRIDGE_PORT --topics $RVIZ_TOPICS"
 wait_for_local_log "$LOCAL_LOG_DIR/wifi_bridge.log" "Wi-Fi timestamps:" 25 || \
   { tail -n 80 "$LOCAL_LOG_DIR/wifi_bridge.log" >&2 2>/dev/null || true; die "工作站 TCP 桥未连上 Go2"; }
 wait_local_topics 30 /tf /LIO/clouds_lidar /grid_map/occupancy || \

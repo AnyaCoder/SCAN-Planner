@@ -148,9 +148,9 @@ the robot or passing camera frames through the state bridge. A separate
 `image_transport republish` node decodes it to
 `/go2/front_camera/image_raw` for the RViz `Front Camera` display.
 The workstation needs `ros-foxy-compressed-image-transport`.
-Both the front camera and VLM overlay start by default with the full stack. Set
-`SCAN_CAMERA_ENABLE=0` to disable the camera, or `SCAN_VLM_ENABLE=0` to keep the
-camera but skip VLM navigation requests.
+The front camera starts by default with the full stack. VLM and its overlay
+are disabled by default; set `SCAN_VLM_ENABLE=1` to enable VLM navigation
+requests. Set `SCAN_CAMERA_ENABLE=0` to disable the front camera.
 The Unitree source is 1920x1080; `front_camera_bridge.py` downsamples it to
 1280x720 before JPEG encoding. The default is 5 Hz, about 0.45 MB/s; raise it
 with `SCAN_CAMERA_FPS=15` if needed. Disable the camera with

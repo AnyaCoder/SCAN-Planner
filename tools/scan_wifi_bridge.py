@@ -89,7 +89,7 @@ UPLINK = [
         Odometry,
         "sensor",
     ),
-    Topic("/LIO/clouds_lidar", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud", 0.20),
+    Topic("/LIO/clouds_lidar", "sensor_msgs/msg/PointCloud2", PointCloud2, "cloud"),
     Topic("/relocalization/map", "sensor_msgs/msg/PointCloud2", PointCloud2, "latched"),
     Topic("/relocalization/status", "std_msgs/msg/String", String, "latched"),
     Topic("/relocalization/fitness", "std_msgs/msg/Float32", Float32, "latched"),
@@ -135,25 +135,27 @@ TYPE_MAP = {topic.type_name: topic.message_cls for topic in UPLINK + DOWNLINK}
 HEAVY_TOPIC_NAMES = frozenset(
     topic.name for topic in UPLINK if topic.message_cls is PointCloud2
 )
-SCAN_RVIZ_TOPICS = frozenset(
+ASTRA_BRIDGE_TOPICS = frozenset(
     {
-        "/robot_description",
+        "/LIO/clouds_lidar",
+        "/LIO/odom_vehicle",
         "/tf",
         "/tf_static",
-        "/LIO/odom_vehicle",
-        BATTERY_TOPIC,
         "/planning/navigation_status",
-        "/LIO/clouds_lidar",
-        "/grid_map/occupancy",
-        "/grid_map/occupancy_inflate",
-        "/grid_map/sliding_map_bbox",
-        "/goal_point",
-        "/self_inflation",
-        "/global_list",
-        "/optimal_list",
-        "/quad_0/path",
     }
 )
+SCAN_RVIZ_TOPICS = ASTRA_BRIDGE_TOPICS | {
+    "/robot_description",
+    BATTERY_TOPIC,
+    "/grid_map/occupancy",
+    "/grid_map/occupancy_inflate",
+    "/grid_map/sliding_map_bbox",
+    "/goal_point",
+    "/self_inflation",
+    "/global_list",
+    "/optimal_list",
+    "/quad_0/path",
+}
 RELOCALIZATION_TOPICS = frozenset(
     {
         "/robot_description",
@@ -174,6 +176,7 @@ RELOCALIZATION_TOPICS = frozenset(
 )
 TOPIC_PROFILES = {
     "rviz": SCAN_RVIZ_TOPICS,
+    "rviz_extra": SCAN_RVIZ_TOPICS - ASTRA_BRIDGE_TOPICS,
     "relocalization": RELOCALIZATION_TOPICS,
 }
 
@@ -679,6 +682,9 @@ def serve_connection(conn, peer, node):
 def run_server(args):
     rclpy.init()
     node = ServerNode()
+    allowed_clients = {
+        item.strip() for item in args.allow_client.split(",") if item.strip()
+    }
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
     spin_thread = threading.Thread(target=executor.spin, daemon=True)
@@ -699,6 +705,10 @@ def run_server(args):
             try:
                 conn, peer = server.accept()
             except socket.timeout:
+                continue
+            if allowed_clients and peer[0] not in allowed_clients:
+                node.get_logger().warning("Wi-Fi client rejected: %s" % (peer,))
+                conn.close()
                 continue
             client_threads = {thread for thread in client_threads if thread.is_alive()}
             thread = threading.Thread(
@@ -954,14 +964,17 @@ def main():
         "--host", default=os.environ.get("GO2_WIFI_HOST", "192.168.76.1")
     )
     parser.add_argument("--port", type=int, default=9000)
-    # Accept legacy launch commands without restoring their single-IP restriction.
-    parser.add_argument("--allow-client", default="", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--allow-client",
+        default="",
+        help="comma-separated client IP allowlist (default: allow all)",
+    )
     parser.add_argument(
         "--topics",
         default="rviz",
         help=(
-            "client uplink topic profile: rviz (default), relocalization, "
-            "all, none, or comma-separated topic names"
+            "client uplink topic profile: rviz (default), rviz_extra, "
+            "relocalization, all, none, or comma-separated topic names"
         ),
     )
     parser.add_argument("--compress", action="store_true")
