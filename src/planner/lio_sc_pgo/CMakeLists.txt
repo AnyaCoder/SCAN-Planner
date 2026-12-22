@@ -28,6 +28,7 @@ find_package(PCL REQUIRED COMPONENTS common filters registration)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
 add_library(sc_pgo_core
@@ -40,7 +41,11 @@ ament_target_dependencies(sc_pgo_core Eigen3)
 target_link_libraries(sc_pgo_core
   ${PCL_LIBRARIES})
 
-add_executable(lio_sc_pgo_node src/pgo_node.cpp)
+add_executable(lio_sc_pgo_node
+  src/pgo_node.cpp
+  src/pose_graph.cpp
+  src/registration.cpp
+  src/reporting.cpp)
 target_include_directories(lio_sc_pgo_node PRIVATE
   ${PCL_INCLUDE_DIRS}
   ${GTSAM_INCLUDE_DIR})
@@ -62,7 +67,22 @@ ament_target_dependencies(lio_sc_pgo_node
   rclcpp
   sensor_msgs
   std_msgs
+  std_srvs
   visualization_msgs)
+
+option(BUILD_TESTING "Build package tests" OFF)
+if(BUILD_TESTING)
+  enable_testing()
+  add_executable(test_recovery test/recovery_test.cpp)
+  target_include_directories(test_recovery PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${GTSAM_INCLUDE_DIR})
+  target_link_libraries(test_recovery gtsam)
+  if(UNIX)
+    target_link_options(test_recovery PRIVATE "-Wl,--disable-new-dtags")
+  endif()
+  add_test(NAME recovery COMMAND test_recovery)
+endif()
 
 install(TARGETS lio_sc_pgo_node
   DESTINATION lib/${PROJECT_NAME})

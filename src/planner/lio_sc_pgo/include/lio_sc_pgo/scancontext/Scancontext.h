@@ -52,20 +52,28 @@ public:
   void makeAndSaveScancontextAndKeys(
     const pcl::PointCloud<SCPointType> & scan_down);
 
-  // Searches only descriptors that existed at query_index, excluding the most
-  // recent exclude_recent_ frames. Returns the candidate keyframe index and
-  // the Scan Context yaw shift in radians.
-  std::pair<int, float> detectLoopClosureID(std::size_t query_index);
+  // Restricts candidates to the saved descriptor window starting at history_begin.
+  std::pair<int, float> detectLoopClosureID(
+    std::size_t query_index, std::size_t history_begin);
 
-  // Drop descriptors and ring keys that have been marginalized from the
-  // bounded pose-graph window.
+  // Searches the saved history with a live scan without inserting it into the
+  // descriptor database. The newest exclude_recent descriptors are ignored.
+  std::pair<int, float> detectLoopClosureIDForScan(
+    const pcl::PointCloud<SCPointType> & scan,
+    int exclude_recent = -1) const;
+
+  // Drop descriptors and ring keys from the bounded keyframe history.
   void popOldest(std::size_t count);
 
-  void setSCdistThres(double distance_threshold);
-  void setMaximumRadius(double max_radius);
   std::size_t size() const;
 
 private:
+  std::pair<int, float> detectLoopClosureIDForDescriptor(
+    const Eigen::MatrixXd & query_descriptor,
+    const std::vector<float> & query_key,
+    std::size_t history_begin,
+    std::size_t history_end) const;
+
   static constexpr int kRings = 20;
   static constexpr int kSectors = 60;
   static constexpr int kCandidatesFromTree = 3;

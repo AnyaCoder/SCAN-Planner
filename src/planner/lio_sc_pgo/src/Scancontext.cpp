@@ -280,34 +280,71 @@ void SCManager::popOldest(std::size_t count)
 }
 
 std::pair<int, float> SCManager::detectLoopClosureID(
-  std::size_t query_index)
+  std::size_t query_index, std::size_t history_begin)
 {
   if (query_index >= polarcontexts_.size() ||
-    static_cast<int>(query_index) < exclude_recent_)
+    query_index >= ringkey_vectors_.size() ||
+    query_index < static_cast<std::size_t>(exclude_recent_))
   {
     return {-1, 0.0f};
   }
 
   const std::size_t history_count =
     query_index - static_cast<std::size_t>(exclude_recent_) + 1;
-  if (history_count == 0) {
+  return detectLoopClosureIDForDescriptor(
+    polarcontexts_[query_index],
+    ringkey_vectors_[query_index],
+    history_begin, history_count);
+}
+
+std::pair<int, float> SCManager::detectLoopClosureIDForScan(
+  const pcl::PointCloud<SCPointType> & scan,
+  int exclude_recent) const
+{
+  const int excluded = exclude_recent < 0
+    ? exclude_recent_
+    : exclude_recent;
+  if (scan.empty() || excluded < 0 ||
+    polarcontexts_.size() <= static_cast<std::size_t>(excluded))
+  {
+    return {-1, 0.0f};
+  }
+
+  const Eigen::MatrixXd descriptor = makeScancontext(scan);
+  const std::vector<float> query_key =
+    eig2stdvec(makeRingkeyFromScancontext(descriptor));
+  const std::size_t history_count =
+    polarcontexts_.size() - static_cast<std::size_t>(excluded);
+  return detectLoopClosureIDForDescriptor(
+    descriptor, query_key, 0, history_count);
+}
+
+std::pair<int, float> SCManager::detectLoopClosureIDForDescriptor(
+  const Eigen::MatrixXd & query_descriptor,
+  const std::vector<float> & query_key,
+  std::size_t history_begin,
+  std::size_t history_end) const
+{
+  if (history_begin >= history_end ||
+    history_end > polarcontexts_.size() ||
+    history_end > ringkey_vectors_.size())
+  {
     return {-1, 0.0f};
   }
 
   KeyMat history_keys(
-    ringkey_vectors_.begin(),
+    ringkey_vectors_.begin() + static_cast<std::ptrdiff_t>(history_begin),
     ringkey_vectors_.begin() +
-    static_cast<std::ptrdiff_t>(history_count));
+    static_cast<std::ptrdiff_t>(history_end));
   InvKeyTree ringkey_tree(kRings, history_keys, 10);
 
   const std::size_t candidate_count = std::min(
-    static_cast<std::size_t>(kCandidatesFromTree), history_count);
+    static_cast<std::size_t>(kCandidatesFromTree), history_end - history_begin);
   std::vector<std::size_t> candidate_indices(candidate_count);
   std::vector<float> candidate_distances(candidate_count);
   nanoflann::KNNResultSet<float> result_set(candidate_count);
   result_set.init(candidate_indices.data(), candidate_distances.data());
 
-  const std::vector<float> & query_key = ringkey_vectors_[query_index];
   ringkey_tree.index->findNeighbors(
     result_set, query_key.data(), nanoflann::SearchParams(10));
 
@@ -323,9 +360,9 @@ std::pair<int, float> SCManager::detectLoopClosureID(
     candidate_idx < found_count; ++candidate_idx)
   {
     const std::size_t history_index =
-      candidate_indices[candidate_idx];
+      history_begin + candidate_indices[candidate_idx];
     const auto match = distanceBtnScanContext(
-      polarcontexts_[query_index],
+      query_descriptor,
       polarcontexts_[history_index]);
     if (match.first < best_distance) {
       best_distance = match.first;
@@ -346,16 +383,6 @@ std::pair<int, float> SCManager::detectLoopClosureID(
   return {
     static_cast<int>(best_index),
     yaw_difference_radians};
-}
-
-void SCManager::setSCdistThres(double distance_threshold)
-{
-  distance_threshold_ = distance_threshold;
-}
-
-void SCManager::setMaximumRadius(double max_radius)
-{
-  max_radius_ = max_radius;
 }
 
 std::size_t SCManager::size() const
