@@ -5,7 +5,13 @@ lio_bridge:
     world_alignment_z: 0.0
     world_alignment_w: 0.9999758047
     cloud_max_z: 1.0
-    align_base_on_start: true
+    # Fixed body/IMU -> base extrinsic derived from the calibrated Go2 camera
+    # and MID-360 mounting. Keep the global yaw across bridge restarts.
+    align_base_on_start: false
+    imu_to_base_x: 0.0142282559
+    imu_to_base_y: -0.1237686620
+    imu_to_base_z: 0.0013017932
+    imu_to_base_w: 0.9922082344
     secondary_cloud_enabled: true
     secondary_cloud_topic: /utlidar/cloud_base
     secondary_cloud_max_age: 0.20

@@ -17,6 +17,8 @@ FAST-LIO2/SC-PGO 到 SCAN-Planner 的 C++ ROS 2 适配器。
 - `/LIO/clouds_lidar`
 - `/LIO/health`
 - `/LIO/pose_reset_epoch`
+- `/LIO/bridge/drift`（锁存的漂移恢复请求）
+- `/LIO/bridge/chassis_speed`（底盘水平速度参考）
 
 ```bash
 source /opt/ros/foxy/setup.bash
@@ -44,9 +46,16 @@ SC-PGO 回环修正先通过 `/LIO/pgo/pose_reset_epoch` 通知 bridge。bridge
 直接使用原始 `/Odometry` 时可以不传 `input_health_topic`，但 watchdog 仍然
 生效。
 
+bridge 启动时在 `/LIO/bridge/drift` 锁存一次 `false`，此后只发布状态变化。
+bridge 在同一时间窗口内比较 SportModeState 底盘速度与 LIO 位姿差分速度。
+持续同向偏差或单步位姿跳变会触发 `true`，暂停两路里程计和点云输出。
+SC-PGO 确认停稳后执行全局重定位和 FAST-LIO 局部地图重建。收到新的
+reset epoch 时，bridge 清除漂移锁存。即使漂移值已是 `false`，仍会重置
+速度历史并递增下游纪元。普通输入超时恢复不会触发纪元变化。
+
 `/Odometry` 只订阅一次；bridge 从同一位姿生成传感器系的 `/LIO/odom_imu` 和底盘系的 `/LIO/odom_vehicle`，不再为已经废弃的 LIO-SAM 双话题路径保留重复订阅和估计器。
 
-`/LIO/odom_imu` 是经过世界校准的 IMU-body 位姿，和 `/cloud_registered_body` 同属 `body` 系。`/LIO/odom_vehicle` 是用于底盘控制的 `base` 位姿：启动后第一帧静止位姿会建立 `IMU -> base` 安装旋转，使 `base` 从水平姿态开始；此后保留真实的 roll/pitch/yaw 变化。若启动时机器人不在水平面，将 `align_base_on_start` 设为 `false`，改用固定安装外参。
+`/LIO/odom_imu` 是经过世界校准的 IMU-body 位姿，和 `/cloud_registered_body` 同属 `body` 系。`/LIO/odom_vehicle` 是用于底盘控制的 `base` 位姿。`align_base_on_start: false` 时使用 `imu_to_base_*` 固定安装外参，它不会因 bridge 重启而重新定义地图 yaw。`align_base_on_start: true` 仅用于没有既有地图时的首次标定启动：第一帧会建立旋转，使 `base` 从水平且 yaw 为零开始；重定位恢复场景不要启用该模式。
 
 默认把 `/utlidar/cloud_base` 与 MID-360 的 `/cloud_registered_body` 合并后再发布到 `/LIO/clouds_lidar`。`/utlidar/cloud_base` 已经由 Unitree 变换到 Go2 的 `base_link`，L1 的物理安装原点仍在 `base_link` 的 `x=0.28945 m、y=0、z=-0.046825 m`。`secondary_transform_*` 只负责固定的 `base_link -> body` 变换：平移 `x=0.068127 m、y=-0.025234 m、z=-0.076623 m` 来自相机-LiDAR 标定得到的 `body` 原点在 `base_link` 中的位置，旋转沿用已经验证过地面水平的 `roll=0.70759 deg、pitch=-13.25043 deg、yaw=-2.02099 deg`。不要再用自由 ICP 的平移量吸收平面配准误差，那会把 L1 感知原点整体拉离真实安装位置。变换后 L1 原点位于 `body` 约 `x=0.360 m、y=-0.035 m、z=-0.056 m`，落在前圆柱偏前的位置。该校正只作用于 L1，不改变 MID-360 链路。第二雷达用于补 MID-360 的盲区和机器人脚下近场；超过 `secondary_cloud_max_age` 的旧帧不会被融合。若需要恢复单 MID-360，设置 `secondary_cloud_enabled:=false`。
 
@@ -60,4 +69,4 @@ python3 debug/tools/calibrate_world_alignment.py
 
 把输出的四元数写回配置并重启。校准后近机器人地面法向残差应小于 `0.2°`。不要用 `ground_height`、障碍膨胀半径或加速度容差去补地面倾斜。
 
-点云使用独立 callback group 与 `MultiThreadedExecutor`，输出为 best effort 以匹配 SCAN 的 `SensorDataQoS`；里程计输出为 reliable。Go2 上的 `CYCLONEDDS_URI` 必须只绑定 `eth0`，工作站 RViz 所需的跨机数据由 `tools/scan_wifi_bridge.py` 经 Wi-Fi TCP 转发。
+点云使用独立 callback group 与 `MultiThreadedExecutor`。点云和两路里程计均使用 best effort。健康状态、重置纪元和漂移锁存使用 reliable 与 transient local。Go2 上的 `CYCLONEDDS_URI` 必须只绑定 `eth0`，工作站 RViz 所需的跨机数据由 `tools/scan_wifi_bridge.py` 经 Wi-Fi TCP 转发。
