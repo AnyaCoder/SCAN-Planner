@@ -71,6 +71,8 @@ def _launch_setup(context):
                     "cloud_topic": "/LIO/clouds_lidar",
                     "vehicle_odom_topic": "/LIO/odom_vehicle",
                     "sensor_odom_topic": "/LIO/odom_imu",
+                    "pose_state_path": str(
+                        SIM_ROOT / "run" / "agent_pose.bin"),
                     "world_frame": "world",
                     "base_frame": "base",
                     "sensor_frame": "body",

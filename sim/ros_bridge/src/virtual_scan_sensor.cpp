@@ -1,9 +1,12 @@
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -29,6 +32,8 @@ constexpr uint32_t kRequestMagic = 0x434C4753U;
 constexpr uint32_t kResponseMagic = 0x534C4753U;
 constexpr uint16_t kProtocolVersion = 2;
 constexpr uint32_t kMaxPointCount = 20000000U;
+constexpr uint32_t kPoseStateMagic = 0x45534F50U;
+constexpr uint16_t kPoseStateVersion = 1;
 
 using Quaternion = std::array<double, 4>;
 
@@ -58,10 +63,108 @@ struct CloudResponseHeader
   uint32_t point_count;
   uint32_t reserved;  // Wire-format padding for future response flags.
 };
+
+struct PoseStateSnapshot
+{
+  uint64_t sequence;
+  uint32_t magic;
+  uint16_t version;
+  uint16_t size;
+  int64_t wall_time_ns;
+  double x;
+  double y;
+  double z;
+  double yaw;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(CloudRequest) == 52, "unexpected GPU cloud request size");
 static_assert(sizeof(CloudResponseHeader) == 16, "unexpected GPU cloud response size");
+static_assert(sizeof(PoseStateSnapshot) == 56, "unexpected pose state size");
+
+class PoseStateWriter
+{
+public:
+  PoseStateWriter() = default;
+  PoseStateWriter(const PoseStateWriter &) = delete;
+  PoseStateWriter &operator=(const PoseStateWriter &) = delete;
+
+  ~PoseStateWriter()
+  {
+    if (snapshot_ != nullptr)
+    {
+      munmap(snapshot_, sizeof(PoseStateSnapshot));
+    }
+  }
+
+  bool open(const std::string &path, std::string &error)
+  {
+    const int descriptor = ::open(
+        path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (descriptor < 0)
+    {
+      error = "cannot open " + path + ": " + std::strerror(errno);
+      return false;
+    }
+    if (ftruncate(descriptor, static_cast<off_t>(sizeof(PoseStateSnapshot))) != 0)
+    {
+      error = "cannot size " + path + ": " + std::strerror(errno);
+      close(descriptor);
+      return false;
+    }
+    void *mapping = mmap(
+        nullptr,
+        sizeof(PoseStateSnapshot),
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED,
+        descriptor,
+        0);
+    const int saved_errno = errno;
+    close(descriptor);
+    if (mapping == MAP_FAILED)
+    {
+      error = "cannot map " + path + ": " + std::strerror(saved_errno);
+      return false;
+    }
+    snapshot_ = static_cast<PoseStateSnapshot *>(mapping);
+    __atomic_store_n(&snapshot_->sequence, 1U, __ATOMIC_RELEASE);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    *snapshot_ = {};
+    snapshot_->magic = kPoseStateMagic;
+    snapshot_->version = kPoseStateVersion;
+    snapshot_->size = static_cast<uint16_t>(sizeof(PoseStateSnapshot));
+    std::atomic_thread_fence(std::memory_order_release);
+    __atomic_store_n(&snapshot_->sequence, 0U, __ATOMIC_RELEASE);
+    return true;
+  }
+
+  void write(
+      const std::array<double, 3> &position,
+      double yaw)
+  {
+    if (snapshot_ == nullptr)
+    {
+      return;
+    }
+    const uint64_t sequence =
+        __atomic_load_n(&snapshot_->sequence, __ATOMIC_ACQUIRE);
+    __atomic_store_n(
+        &snapshot_->sequence, sequence + 1U, __ATOMIC_RELEASE);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    snapshot_->wall_time_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    snapshot_->x = position[0];
+    snapshot_->y = position[1];
+    snapshot_->z = position[2];
+    snapshot_->yaw = yaw;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    __atomic_store_n(
+        &snapshot_->sequence, sequence + 2U, __ATOMIC_RELEASE);
+  }
+
+private:
+  PoseStateSnapshot *snapshot_{nullptr};
+};
 
 Quaternion normalizedQuaternion(const geometry_msgs::msg::Quaternion &message)
 {
@@ -302,6 +405,8 @@ public:
       : Node("virtual_scan_sensor"),
         socket_path_(declare_parameter<std::string>(
             "gpu_socket", "/workspace/sim/run/gpu_cloud.sock")),
+        pose_state_path_(declare_parameter<std::string>(
+            "pose_state_path", "/workspace/sim/run/agent_pose.bin")),
         cloud_client_(socket_path_)
   {
     cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/LIO/clouds_lidar");
@@ -355,6 +460,14 @@ public:
         cloud_topic_, cloud_qos);
     transform_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
+    std::string pose_state_error;
+    if (!pose_state_writer_.open(pose_state_path_, pose_state_error))
+    {
+      RCLCPP_WARN(
+          get_logger(), "Live pose state is unavailable: %s",
+          pose_state_error.c_str());
+    }
+
     odom_timer_ = create_wall_timer(
         std::chrono::duration<double>(1.0 / odom_rate_hz),
         std::bind(&VirtualScanSensor::publishOdometry, this));
@@ -364,10 +477,11 @@ public:
 
     RCLCPP_INFO(
         get_logger(),
-        "Virtual LiDAR ready: input=%s output=%s socket=%s",
+        "Virtual LiDAR ready: input=%s output=%s socket=%s pose_state=%s",
         input_pose_topic_.c_str(),
         cloud_topic_.c_str(),
-        socket_path_.c_str());
+        socket_path_.c_str(),
+        pose_state_path_.c_str());
   }
 
 private:
@@ -407,6 +521,12 @@ private:
     pose_state_.body_orientation = body_orientation;
     pose_state_.body_linear_velocity = body_velocity;
     pose_state_.body_angular_velocity_z = message->twist.twist.angular.z;
+    const double yaw = std::atan2(
+        2.0 * (quaternion[3] * quaternion[2] +
+               quaternion[0] * quaternion[1]),
+        1.0 - 2.0 * (quaternion[1] * quaternion[1] +
+                     quaternion[2] * quaternion[2]));
+    pose_state_writer_.write(position, yaw);
   }
 
   void publishOdometry()
@@ -560,6 +680,7 @@ private:
   std::string base_frame_;
   std::string sensor_frame_;
   std::string socket_path_;
+  std::string pose_state_path_;
   double primary_min_range_m_{0.5};
   double secondary_min_range_m_{0.05};
   double max_range_m_{10.0};
@@ -569,6 +690,7 @@ private:
   float intensity_{128.0F};
   PoseState pose_state_;
   UnixCloudClient cloud_client_;
+  PoseStateWriter pose_state_writer_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr pose_subscription_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr vehicle_odom_publisher_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr sensor_odom_publisher_;

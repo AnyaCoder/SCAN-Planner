@@ -28,6 +28,26 @@ GPU 点云、里程计、相机、TF、关节状态以及 `/cmd_vel` 运动学�
 `~/Astra/astra/sim/patterns/SCAN_METHOD.md`，不伪造缓存中不存在的扫描线时间
 或反射强度。
 
+### MP3D episode 接入
+
+HSGM 的 MP3D GLB、R2R/RxR episode JSON 由 Astra 导入为一个共享的
+`MP3DSCN1` 几何缓存、`MP3DTEX1` RGBA 贴图缓存和每 episode 一份 manifest。
+GLB 是 Z-up，先按右手旋转 `(x,y,z)->(x,z,-y)` 转为 Habitat 坐标，再转为
+ROS `+X` 向前、`+Y` 向左、`+Z` 向上的场景坐标。每个 episode 用起点向下
+采样可见地面，把地面锚定在 `z=-0.4 m`，机器人 Base 在 `(0,0,0)`，起点
+yaw 由原四元数旋转得到。
+
+`gpu_cloud_server` 与 `virtual_stack.launch.py` 读取同一份 manifest：
+host 服务用其中的 `world_from_scene` 和 `scene/textures` 缓存渲染点云；
+`go2_kinematic_sim` 用其中的归一化起点和 yaw。Compose 以相同绝对路径只读
+挂载 `/data/AnyaCoder/Astra-runtime`，避免容器和工作站路径漂移。
+
+首个验收 episode 为 `zsNo4HB9uLZ` episode 1：208,075 三角形、47 材质、
+47 贴图；A4000 GPU 实测全景、Go2 鱼眼、高视点均全画面命中，起点前向射线
+与 Habitat-Sim 深度对齐。虚拟 SCAN 起点为 `(0,0,0), yaw=60°`，5 Hz
+`/LIO/clouds_lidar` 约 4.6k 点，地面约 `z=-0.42 m`；原版规划器生成占用图、
+膨胀图和 `self_inflation` 双圆柱。
+
 ## Go2 可选任务回执接口
 
 Astra 使用独立的可选任务接口，不替换原有手动导航：

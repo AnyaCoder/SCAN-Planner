@@ -28,6 +28,45 @@ Foxy package files currently return HTTP 404, the build probes one known Foxy
 package and falls back only to the Tencent mirror when TUNA's software pool is
 unavailable. The ROS signing key still comes from TUNA.
 
+MP3D runs consume the normalized episode manifest produced by Astra's importer.
+The manifest is the single source for the start pose and scene transform:
+
+- Astra loads the manifest when `ASTRA_SIM_EPISODE` is set.
+- The host GPU cloud service receives the manifest's scene cache and
+  `world_from_scene` transform.
+- The virtual stack receives the same manifest and initializes
+  `go2_kinematic_sim` with its normalized start position and yaw.
+- `virtual_scan_sensor` also publishes a coherent live pose snapshot to
+  `sim/run/agent_pose.bin`; Astra reads that same file for its camera and
+  point-cloud views while RViz moves the virtual robot.
+
+The data mount keeps absolute scene-cache paths identical inside the
+container. On A4000, for the pilot episode:
+
+```bash
+cd /data/AnyaCoder/SCAN-Planner/foxy_ws/sim
+export SCAN_SIM_EPISODE=/data/AnyaCoder/Astra-runtime/astra/sim/worlds/mp3d/zsNo4HB9uLZ_episode_1.json
+export DOCKER_HOST=unix:///data/AnyaCoder/docker-foxy/docker.sock
+
+python3 serve_gpu_cloud.py \
+  --episode "$SCAN_SIM_EPISODE" \
+  --server /data/AnyaCoder/Astra-runtime/astra/sim/build/gpu_cloud_server \
+  --library /data/AnyaCoder/Astra-runtime/astra/sim/_gpu_lidar.so \
+  --patterns /data/AnyaCoder/Astra-runtime/astra/sim/patterns \
+  --socket /data/AnyaCoder/SCAN-Planner/foxy_ws/sim/run/gpu_cloud.sock \
+  --device 6 &
+
+docker compose up -d
+docker compose exec foxy bash -lc '
+  source /opt/ros/foxy/setup.bash
+  source /opt/scan/install/setup.bash
+  exec ros2 launch /workspace/sim/launch/virtual_stack.launch.py \
+    episode:="/data/AnyaCoder/Astra-runtime/astra/sim/worlds/mp3d/zsNo4HB9uLZ_episode_1.json"
+'
+```
+
+Without `SCAN_SIM_EPISODE`, the existing zero start pose is unchanged.
+
 ## Build and start
 
 ```bash
