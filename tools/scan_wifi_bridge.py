@@ -146,6 +146,7 @@ ASTRA_BRIDGE_TOPICS = frozenset(
 )
 SCAN_RVIZ_TOPICS = ASTRA_BRIDGE_TOPICS | {
     "/robot_description",
+    "/joint_states",
     BATTERY_TOPIC,
     "/grid_map/occupancy",
     "/grid_map/occupancy_inflate",
