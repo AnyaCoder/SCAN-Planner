@@ -920,12 +920,18 @@ namespace scan_planner
     case REPLAN_TRAJ:
     {
       // The trajectory optimizer cannot generate a segment shorter than 0.2 m.
-      if (mission_goal_ && withinNavigationGoalTolerance() &&
-          (end_pt_ - odom_pos_).norm() < 0.2 && odom_vel_.norm() < 0.1)
+      const bool reached_terminal_goal =
+          (end_pt_ - odom_pos_).norm() < 0.2 &&
+          (!mission_goal_ ||
+           (withinNavigationGoalTolerance() && odom_vel_.norm() < 0.1));
+      if (reached_terminal_goal)
       {
-        finishNavigationGoal();
+        if (mission_goal_)
+          finishNavigationGoal();
+        else
+          have_target_ = false;
         replan_fail_count_ = 0;
-        changeFSMExecState(WAIT_TARGET, "MISSION");
+        changeFSMExecState(WAIT_TARGET, mission_goal_ ? "MISSION" : "GOAL");
         return;
       }
       if (node_->now().seconds() < next_replan_attempt_sec_)
