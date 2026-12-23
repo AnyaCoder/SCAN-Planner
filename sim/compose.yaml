@@ -24,8 +24,10 @@ services:
       SCAN_AUTO_BUILD: ${SCAN_AUTO_BUILD:-1}
       SCAN_BUILD_BASE: /opt/scan/build
       SCAN_INSTALL_BASE: /opt/scan/install
+      SCAN_SIM_EPISODE: ${SCAN_SIM_EPISODE:-}
     volumes:
       - ..:/workspace:rw
+      - ${SCAN_SIM_DATA_ROOT:-/data/AnyaCoder/Astra-runtime}:${SCAN_SIM_DATA_ROOT:-/data/AnyaCoder/Astra-runtime}:ro
       - ./entrypoint.sh:/usr/local/bin/scan-sim-entrypoint:ro
       - scan_build:/opt/scan/build
       - scan_install:/opt/scan/install

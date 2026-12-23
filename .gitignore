@@ -11,6 +11,7 @@
 # ROS runtime state
 /.ros/
 /maps/
+/sim/run/
 *.bag
 *.db3
 *.mcap
