@@ -1,12 +1,32 @@
 # 当前施工：长程任务导航
 
-更新日期：2026-12-20
+更新日期：2026-12-23
 
 当前可运行的自动导航入口是“Jev 快慢导航”。Jev 负责从程序生成的
 `HIT/MID` 地面点中选点，程序负责反投影并把点交给 SCAN，VLM 负责管理子任务、
 完成条件和慢思考。子任务状态组织参考 ProFocus 的观测、证据和短期记忆方式；
 当前 Jev 运行链路不导入 ProFocus，也不运行它的导航图或模型流程。
 标题含“历史”的章节记录旧单步 VLM 和已撤回实验。
+
+## 虚拟环境迁移
+
+先前的 `scan_virtual_dog` 在 C++ 服务内另写了一套路点规划和跟踪控制，
+与真机 SCAN-Planner 不是同一实现，已从本地源码、构建脚本、systemd 单元和
+A4000 部署中删除。虚拟环境不再生成自己的 A* 路径。
+
+迁移版本直接运行本仓库的 `plan_env`、`path_searching`、`bspline_opt`、
+`traj_utils`、`scan_planner_node` 和 `closed_loop_controller`。虚拟端只负责
+GPU 点云、里程计、相机、TF、关节状态以及 `/cmd_vel` 运动学积分；路径、
+碰撞检查、B 样条优化、控制器输出和 `/self_inflation` 均由真机 SCAN 源码产生。
+迁移完成前不启用虚拟 SCAN 服务。
+
+虚拟雷达链路按真机 `lio_bridge` 的最终输入契约发布：Mid-360 使用 Body/IMU
+系缓存并应用 `0.5 m` 盲区与 `point_filter_num=3`，L1 使用 Base 系缓存和
+真机标定外参，合并后在 Body 系过滤 `z <= 1.0 m`，以 5 Hz 发布
+`/LIO/clouds_lidar`。当前明确采用 10 m 距离上限。真机扫描结构、现场抽样、
+坐标系、缓存字段和缺失的逐点时间均记录在
+`~/Astra/astra/sim/patterns/SCAN_METHOD.md`，不伪造缓存中不存在的扫描线时间
+或反射强度。
 
 ## Go2 可选任务回执接口
 

@@ -1,0 +1,27 @@
+scan_planner_node:
+  ros__parameters:
+    use_sim_time: false
+    fsm.cautious_mode: true
+    grid_map.sensor_type: lidar
+    grid_map.cloud_is_world: false
+    grid_map.need_extrinsic: false
+
+closed_loop_controller:
+  ros__parameters:
+    use_sim_time: false
+    cautious_mode: true
+
+go2_kinematic_sim:
+  ros__parameters:
+    use_sim_time: false
+    init_x: 0.0
+    init_y: 0.0
+    init_z: 0.0
+    init_yaw: 0.0
+    publish_tf: true
+    frame_id: world
+    child_frame_id: base
+
+go2_gait_publisher:
+  ros__parameters:
+    use_sim_time: false

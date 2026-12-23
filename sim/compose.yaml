@@ -1,0 +1,36 @@
+name: scan-planner-foxy-sim
+
+services:
+  foxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      network: host
+      args:
+        BASE_IMAGE: ${SCAN_SIM_BASE_IMAGE:-swr.cn-north-4.myhuaweicloud.com/ddn-k8s/docker.io/library/ubuntu:20.04}
+        UBUNTU_MIRROR: ${SCAN_SIM_UBUNTU_MIRROR:-http://mirrors.tuna.tsinghua.edu.cn/ubuntu}
+        ROS_MIRROR: ${SCAN_SIM_ROS_MIRROR:-https://mirrors.tuna.tsinghua.edu.cn/ros2/ubuntu}
+        ROS_FALLBACK_MIRROR: ${SCAN_SIM_ROS_FALLBACK_MIRROR:-https://mirrors.cloud.tencent.com/ros2/ubuntu}
+        ROS_KEY_URL: ${SCAN_SIM_ROS_KEY_URL:-https://mirrors.tuna.tsinghua.edu.cn/rosdistro/ros.key}
+    image: scan-planner-foxy-sim:ubuntu20.04
+    init: true
+    ports:
+      - "9000:9000"
+    stdin_open: true
+    tty: true
+    environment:
+      ROS_DOMAIN_ID: ${SCAN_ROS_DOMAIN_ID:-0}
+      RMW_IMPLEMENTATION: rmw_cyclonedds_cpp
+      SCAN_AUTO_BUILD: ${SCAN_AUTO_BUILD:-1}
+      SCAN_BUILD_BASE: /opt/scan/build
+      SCAN_INSTALL_BASE: /opt/scan/install
+    volumes:
+      - ..:/workspace:rw
+      - ./entrypoint.sh:/usr/local/bin/scan-sim-entrypoint:ro
+      - scan_build:/opt/scan/build
+      - scan_install:/opt/scan/install
+    command: ["sleep", "infinity"]
+
+volumes:
+  scan_build:
+  scan_install:

@@ -6,22 +6,21 @@ if(NOT CMAKE_CXX_STANDARD)
 endif()
 set(CMAKE_AUTOMOC ON)
 add_compile_options(-Wall -Wextra -Wpedantic)
+option(
+  SCAN_BUILD_VISUAL_TOOLS
+  "Build RViz approval panel and YOLO overlay tools"
+  ON
+)
 
 find_package(ament_cmake REQUIRED)
 find_package(ament_index_cpp REQUIRED)
 find_package(bspline_opt REQUIRED)
-find_package(CURL REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
-find_package(jsoncpp REQUIRED)
 find_package(nav_msgs REQUIRED)
-find_package(OpenCV REQUIRED)
 find_package(path_searching REQUIRED)
 find_package(plan_env REQUIRED)
-find_package(pluginlib REQUIRED)
-find_package(Qt5 REQUIRED COMPONENTS Network Widgets)
 find_package(rclcpp REQUIRED)
-find_package(rviz_common REQUIRED)
 find_package(scan_planner_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -30,6 +29,15 @@ find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(traj_utils REQUIRED)
 find_package(visualization_msgs REQUIRED)
+
+if(SCAN_BUILD_VISUAL_TOOLS)
+  find_package(CURL REQUIRED)
+  find_package(jsoncpp REQUIRED)
+  find_package(OpenCV REQUIRED)
+  find_package(pluginlib REQUIRED)
+  find_package(Qt5 REQUIRED COMPONENTS Network Widgets)
+  find_package(rviz_common REQUIRED)
+endif()
 
 set(scan_planner_dependencies
   ament_index_cpp bspline_opt geometry_msgs nav_msgs path_searching plan_env
@@ -44,24 +52,26 @@ target_include_directories(scan_planner_node PRIVATE include)
 ament_target_dependencies(scan_planner_node ${scan_planner_dependencies})
 target_link_libraries(scan_planner_node Eigen3::Eigen)
 
-add_executable(yolo_overlay_node src/yolo_overlay_node.cpp)
-ament_target_dependencies(yolo_overlay_node rclcpp sensor_msgs)
-target_include_directories(yolo_overlay_node PRIVATE ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(yolo_overlay_node
-  CURL::libcurl jsoncpp_lib ${OpenCV_LIBRARIES})
+if(SCAN_BUILD_VISUAL_TOOLS)
+  add_executable(yolo_overlay_node src/yolo_overlay_node.cpp)
+  ament_target_dependencies(yolo_overlay_node rclcpp sensor_msgs)
+  target_include_directories(yolo_overlay_node PRIVATE ${OpenCV_INCLUDE_DIRS})
+  target_link_libraries(yolo_overlay_node
+    CURL::libcurl jsoncpp_lib ${OpenCV_LIBRARIES})
 
-add_library(vlm_approval_panel SHARED
-  src/vlm_approval_panel.cpp
-  src/vlm_approval_panel_jev.cpp
-  include/plan_manage/vlm_approval_panel.hpp)
-target_include_directories(vlm_approval_panel PRIVATE
-  include ${OpenCV_INCLUDE_DIRS})
-ament_target_dependencies(vlm_approval_panel
-  rclcpp rviz_common sensor_msgs std_msgs jsoncpp)
-target_link_libraries(vlm_approval_panel
-  Qt5::Network Qt5::Widgets jsoncpp_lib ${OpenCV_LIBRARIES})
-pluginlib_export_plugin_description_file(rviz_common
-  plugins_description.xml)
+  add_library(vlm_approval_panel SHARED
+    src/vlm_approval_panel.cpp
+    src/vlm_approval_panel_jev.cpp
+    include/plan_manage/vlm_approval_panel.hpp)
+  target_include_directories(vlm_approval_panel PRIVATE
+    include ${OpenCV_INCLUDE_DIRS})
+  ament_target_dependencies(vlm_approval_panel
+    rclcpp rviz_common sensor_msgs std_msgs jsoncpp)
+  target_link_libraries(vlm_approval_panel
+    Qt5::Network Qt5::Widgets jsoncpp_lib ${OpenCV_LIBRARIES})
+  pluginlib_export_plugin_description_file(rviz_common
+    plugins_description.xml)
+endif()
 
 foreach(target open_loop_controller closed_loop_controller go2_kinematic_sim go2_gait_publisher)
   add_executable(${target} src/${target}.cpp)
@@ -74,18 +84,22 @@ endforeach()
 
 install(TARGETS
   scan_planner_node open_loop_controller closed_loop_controller
-  go2_kinematic_sim go2_gait_publisher yolo_overlay_node
+  go2_kinematic_sim go2_gait_publisher
   DESTINATION lib/${PROJECT_NAME})
-install(TARGETS vlm_approval_panel
-  LIBRARY DESTINATION lib)
+if(SCAN_BUILD_VISUAL_TOOLS)
+  install(TARGETS yolo_overlay_node DESTINATION lib/${PROJECT_NAME})
+  install(TARGETS vlm_approval_panel LIBRARY DESTINATION lib)
+endif()
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME} OPTIONAL)
 install(FILES launch/default.rviz launch/default_real.rviz
   DESTINATION share/${PROJECT_NAME}/rviz OPTIONAL)
-install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../../../ProFocus/
-  DESTINATION share/${PROJECT_NAME}/ProFocus
-  PATTERN "__pycache__" EXCLUDE
-  PATTERN ".gitignore" EXCLUDE)
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../ProFocus")
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/../../../ProFocus/
+    DESTINATION share/${PROJECT_NAME}/ProFocus
+    PATTERN "__pycache__" EXCLUDE
+    PATTERN ".gitignore" EXCLUDE)
+endif()
 install(PROGRAMS
   scripts/clicked_waypoint_recorder.py
   scripts/mission_manager.py
