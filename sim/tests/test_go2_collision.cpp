@@ -20,6 +20,7 @@ int main(int argc, char** argv)
   assert(wall.blocked(0,0,0,2,0,0));
   assert(wall.blocked(2,0,0,-2,0,0));
   assert(!wall.blocked(.619,0,0,-.1,0,0));
+  assert(!wall.blocked(.621,0,0,-.2,0,0));
   // Conservative swept bounds must be refined to the exact footprint. A
   // nearby turn with no actual contact remains allowed.
   assert(!wall.blocked(.619,0,0,0,0,0.25));

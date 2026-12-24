@@ -48,7 +48,8 @@ public:
       collision_->load(path, declare_parameter<std::vector<double>>(
           "collision_transform", std::vector<double>{}));
       if (collision_->collides(x_, y_, yaw_))
-        throw std::runtime_error("Go2 start pose intersects collision scene");
+        RCLCPP_WARN(get_logger(),
+                    "Go2 start pose intersects the collision scene; recovery motion is enabled");
       RCLCPP_INFO(get_logger(), "Go2 collision scene loaded: %s", path.c_str());
     }
 

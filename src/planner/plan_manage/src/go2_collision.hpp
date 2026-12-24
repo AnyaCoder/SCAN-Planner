@@ -181,13 +181,28 @@ class Go2Collision
     if (!std::isfinite(travel)) return true;
     if (travel == 0) return false;
     const int n = std::max(1, static_cast<int>(std::ceil(travel / 0.01)));
+    // If numerical drift or an external command has already placed the
+    // footprint in contact, allow a command that demonstrably exits the
+    // contact. Otherwise the simulator can never recover from that state.
+    bool escaped_initial_contact = !collides(x, y, yaw);
     for (int i = 0; i < n; ++i)
     {
       const double f = (i + 0.5) / n;
+      const double sample_x = x + f * dx;
+      const double sample_y = y + f * dy;
+      const double sample_yaw = yaw + f * angle;
+      if (!escaped_initial_contact)
+      {
+        if (!collides(sample_x, sample_y, sample_yaw))
+          escaped_initial_contact = true;
+        continue;
+      }
       if (intervalBlocked(x + f*dx, y + f*dy, yaw + f*angle,
                           dx/n, dy/n, angle/n, travel / (2*n))) return true;
     }
-    return false;
+    // A command that never reaches a collision-free sample is still pushing
+    // into the obstacle and must remain blocked.
+    return !escaped_initial_contact;
   }
 
  private:
