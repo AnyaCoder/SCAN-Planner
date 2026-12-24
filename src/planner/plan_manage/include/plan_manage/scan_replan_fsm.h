@@ -62,11 +62,10 @@ namespace scan_planner
     int navi_mode_; // 1 manual select, 2 hard code
     double no_replan_thresh_, replan_thresh_;
     std::vector<Eigen::Vector3d> preset_waypoints_;
-    int waypoint_num_;
     double planning_horizon_;
     double emergency_time_;
     double self_inflation_z_up_, self_inflation_z_down_;
-    double self_double_cylinder_radius_, self_double_cylinder_offset_;
+    double self_double_cylinder_radius_, self_double_cylinder_offset_, self_double_cylinder_shift_{0.0};
     double body_height_;
     std::string self_inflation_frame_id_;
 
@@ -98,10 +97,10 @@ namespace scan_planner
     rclcpp::Time recovery_deadline_;
     rclcpp::Time last_freeze_update_time_;
 
-    Eigen::Vector3d odom_pos_, odom_vel_, odom_acc_; // odometry state
+    Eigen::Vector3d odom_pos_, odom_vel_; // odometry state
     Eigen::Quaterniond odom_orient_;
 
-    Eigen::Vector3d init_pt_, start_pt_, start_vel_, start_acc_, start_yaw_; // start state
+    Eigen::Vector3d start_pt_, start_vel_, start_acc_; // start state
     Eigen::Vector3d end_pt_, end_vel_;                                       // goal state
     Eigen::Vector3d local_target_pt_, local_target_vel_;                     // local target state
     std::vector<Eigen::Vector3d> active_waypoints_;
@@ -170,9 +169,7 @@ namespace scan_planner
     bool planFromCurrentTraj();
     void setStartStateFromOdomOrCurrentTraj();
 
-    /* return value: std::pair< Times of the same state be continuously called, current continuously called state > */
-    void changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call);
-    std::pair<int, SCANReplanFSM::FSM_EXEC_STATE> timesOfConsecutiveStateCalls();
+    void changeFSMExecState(FSM_EXEC_STATE new_state, const std::string &pos_call);
     void printFSMExecState();
 
     void planGlobalTrajbyGivenWps();
@@ -201,8 +198,6 @@ namespace scan_planner
     void odometryCallback(nav_msgs::msg::Odometry::ConstSharedPtr msg);
     void go2ExecutionFrozenCallback(std_msgs::msg::Bool::ConstSharedPtr msg);
     void recoveryDoneCallback(std_msgs::msg::Bool::ConstSharedPtr msg);
-
-    bool checkCollision();
 
   public:
     SCANReplanFSM(/* args */)

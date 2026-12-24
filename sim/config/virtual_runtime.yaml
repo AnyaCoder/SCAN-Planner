@@ -5,6 +5,10 @@ scan_planner_node:
     grid_map.sensor_type: lidar
     grid_map.cloud_is_world: false
     grid_map.need_extrinsic: false
+    # Standing Go2. Centers at +0.165 m and -0.235 m in the base frame.
+    grid_map.double_cylinder_radius: 0.215
+    grid_map.double_cylinder_offset: 0.20
+    grid_map.double_cylinder_shift: -0.035
 
 closed_loop_controller:
   ros__parameters:

@@ -25,6 +25,7 @@ services:
       SCAN_BUILD_BASE: /opt/scan/build
       SCAN_INSTALL_BASE: /opt/scan/install
       SCAN_SIM_EPISODE: ${SCAN_SIM_EPISODE:-}
+      SCAN_SIM_DATA_ROOT: ${SCAN_SIM_DATA_ROOT:-/data/AnyaCoder/Astra-runtime}
     volumes:
       - ..:/workspace:rw
       - ${SCAN_SIM_DATA_ROOT:-/data/AnyaCoder/Astra-runtime}:${SCAN_SIM_DATA_ROOT:-/data/AnyaCoder/Astra-runtime}:ro

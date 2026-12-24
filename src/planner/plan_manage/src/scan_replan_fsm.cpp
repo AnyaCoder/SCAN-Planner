@@ -113,6 +113,7 @@ namespace scan_planner
     self_inflation_z_down_ = load_parameter<double>(node_, "grid_map.obstacles_inflation_z_down", 0.0);
     self_double_cylinder_radius_ = load_parameter<double>(node_, "grid_map.double_cylinder_radius", 0.0);
     self_double_cylinder_offset_ = load_parameter<double>(node_, "grid_map.double_cylinder_offset", 0.0);
+    self_double_cylinder_shift_ = load_parameter<double>(node_, "grid_map.double_cylinder_shift", 0.0);
     body_height_ = load_parameter<double>(node_, "grid_map.body_height", 0.4);
     self_inflation_frame_id_ = load_parameter<std::string>(node_, "grid_map.frame_id", "world");
 
@@ -121,9 +122,8 @@ namespace scan_planner
       const auto flat_waypoints = load_parameter<std::vector<double>>(node_, "fsm.waypoints", {});
       if (flat_waypoints.empty() || flat_waypoints.size() % 3 != 0)
         throw std::runtime_error("navi_mode=2 requires non-empty fsm.waypoints with x,y,z triples");
-      waypoint_num_ = static_cast<int>(flat_waypoints.size() / 3);
-      preset_waypoints_.resize(waypoint_num_);
-      for (int i = 0; i < waypoint_num_; i++)
+      preset_waypoints_.resize(flat_waypoints.size() / 3);
+      for (size_t i = 0; i < preset_waypoints_.size(); ++i)
       {
         preset_waypoints_[i] = Eigen::Vector3d(flat_waypoints[3 * i], flat_waypoints[3 * i + 1],
                                                flat_waypoints[3 * i + 2]);
@@ -213,7 +213,6 @@ namespace scan_planner
     recovery_attempts_ = 0;
     recovery_done_ = false;
     next_replan_attempt_sec_ = 0.0;
-    init_pt_ = odom_pos_;
 
     if (planNextWaypoint())
     {
@@ -315,11 +314,9 @@ namespace scan_planner
     recovery_attempts_ = 0;
     recovery_done_ = false;
     next_replan_attempt_sec_ = 0.0;
-    init_pt_ = odom_pos_;
 
-    bool success = false;
     end_pt_ << msg->poses[0].pose.position.x, msg->poses[0].pose.position.y, msg->poses[0].pose.position.z;
-    success = planner_manager_->planGlobalTraj(odom_pos_, odom_vel_, Eigen::Vector3d::Zero(), end_pt_, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
+    bool success = planner_manager_->planGlobalTraj(odom_pos_, odom_vel_, Eigen::Vector3d::Zero(), end_pt_, Eigen::Vector3d::Zero(), Eigen::Vector3d::Zero());
 
     if (success)
       success = adjustGlobalTargetIfOccupied();
@@ -352,7 +349,6 @@ namespace scan_planner
       else if (exec_state_ == EXEC_TRAJ)
         changeFSMExecState(REPLAN_TRAJ, "TRIG");
 
-      // visualization_->displayGoalPoint(end_pt_, Eigen::Vector4d(1, 0, 0, 1), 0.3, 0);
       visualization_->displayGlobalPathList(gloabl_traj, 0.1, 0);
     }
     else
@@ -572,8 +568,6 @@ namespace scan_planner
     odom_vel_(1) = msg->twist.twist.linear.y;
     odom_vel_(2) = msg->twist.twist.linear.z;
 
-    //odom_acc_ = estimateAcc( msg );
-
     odom_orient_.w() = msg->pose.pose.orientation.w;
     odom_orient_.x() = msg->pose.pose.orientation.x;
     odom_orient_.y() = msg->pose.pose.orientation.y;
@@ -776,7 +770,9 @@ namespace scan_planner
     Eigen::Vector3d center = odom_pos_;
     center(2) += 0.5 * (z_up - z_down);
 
-    Eigen::Vector3d heading(std::cos(getOdomYaw()), std::sin(getOdomYaw()), 0.0);
+    const double yaw = getOdomYaw();
+    const Eigen::Vector3d heading(std::cos(yaw), std::sin(yaw), 0.0);
+    center += self_double_cylinder_shift_ * heading;
     Eigen::Vector3d front = center + self_double_cylinder_offset_ * heading;
     Eigen::Vector3d rear = center - self_double_cylinder_offset_ * heading;
 
@@ -793,7 +789,7 @@ namespace scan_planner
     self_inflation_pub_->publish(marker);
   }
 
-  void SCANReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, string pos_call)
+  void SCANReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, const std::string &pos_call)
   {
 
     if (new_state == exec_state_)
@@ -806,11 +802,6 @@ namespace scan_planner
     cout << "[" + pos_call + "]: from " + fsmStateName(pre_s) + " to " +
                 fsmStateName(int(new_state))
          << endl;
-  }
-
-  std::pair<int, SCANReplanFSM::FSM_EXEC_STATE> SCANReplanFSM::timesOfConsecutiveStateCalls()
-  {
-    return std::pair<int, FSM_EXEC_STATE>(continuously_called_times_, exec_state_);
   }
 
   void SCANReplanFSM::printFSMExecState()
@@ -888,16 +879,7 @@ namespace scan_planner
         return;
       setStartStateFromOdomOrCurrentTraj();
 
-      // Eigen::Vector3d rot_x = odom_orient_.toRotationMatrix().block(0, 0, 3, 1);
-      // start_yaw_(0)         = atan2(rot_x(1), rot_x(0));
-      // start_yaw_(1) = start_yaw_(2) = 0.0;
-
-      bool flag_random_poly_init;
-      if (timesOfConsecutiveStateCalls().first == 1)
-        flag_random_poly_init = false;
-      else
-        flag_random_poly_init = true;
-
+      const bool flag_random_poly_init = continuously_called_times_ != 1;
       bool success = callReboundReplan(true, flag_random_poly_init);
       if (success)
       {
@@ -1008,20 +990,10 @@ namespace scan_planner
         changeFSMExecState(WAIT_TARGET, "FSM");
         return;
       }
-      else if ((end_pt_ - pos).norm() < no_replan_thresh_)
-      {
-        // cout << "near end" << endl;
+      if ((end_pt_ - pos).norm() < no_replan_thresh_ ||
+          (info->start_pos_ - pos).norm() < replan_thresh_)
         return;
-      }
-      else if ((info->start_pos_ - pos).norm() < replan_thresh_)
-      {
-        // cout << "near start" << endl;
-        return;
-      }
-      else
-      {
-        changeFSMExecState(REPLAN_TRAJ, "FSM");
-      }
+      changeFSMExecState(REPLAN_TRAJ, "FSM");
       break;
     }
 
@@ -1509,7 +1481,7 @@ namespace scan_planner
     double t_cur = (time_now - info->start_time_).seconds();
     t_cur = std::min(std::max(t_cur, 0.0), info->duration_);
 
-    //cout << "info->velocity_traj_=" << info->velocity_traj_.get_control_points() << endl;
+
 
     start_pt_ = odom_pos_;
     start_vel_ = info->velocity_traj_.evaluateDeBoorT(t_cur);
@@ -1601,26 +1573,16 @@ namespace scan_planner
       Eigen::Vector3d pos_next = info->position_traj_.evaluateDeBoorT(std::min(t + time_step, info->duration_));
       if (map->getInflateOccupancy(pos, estimateYawFromSegment(pos, pos_next)))
       {
-        if (planFromCurrentTraj()) // Make a chance
-        {
+        if (planFromCurrentTraj())
           changeFSMExecState(EXEC_TRAJ, "SAFETY");
-          return;
+        else if (t - t_cur < emergency_time_)
+        {
+          RCLCPP_WARN(node_->get_logger(), "Obstacle discovered; emergency stop in %.3fs", t - t_cur);
+          changeFSMExecState(EMERGENCY_STOP, "SAFETY");
         }
         else
-        {
-          if (t - t_cur < emergency_time_) // 0.8s of emergency time
-          {
-            RCLCPP_WARN(node_->get_logger(), "Obstacle discovered; emergency stop in %.3fs", t - t_cur);
-            changeFSMExecState(EMERGENCY_STOP, "SAFETY");
-          }
-          else
-          {
-            //ROS_WARN("current traj in collision, replan.");
-            changeFSMExecState(REPLAN_TRAJ, "SAFETY");
-          }
-          return;
-        }
-        break;
+          changeFSMExecState(REPLAN_TRAJ, "SAFETY");
+        return;
       }
     }
   }
@@ -1803,14 +1765,11 @@ namespace scan_planner
 
     if ((end_pt_ - local_target_pt_).norm() < (planner_manager_->pp_.max_vel_ * planner_manager_->pp_.max_vel_) / (2 * planner_manager_->pp_.max_acc_))
     {
-      // local_target_vel_ = (end_pt_ - init_pt_).normalized() * planner_manager_->pp_.max_vel_ * (( end_pt_ - local_target_pt_ ).norm() / ((planner_manager_->pp_.max_vel_*planner_manager_->pp_.max_vel_)/(2*planner_manager_->pp_.max_acc_)));
-      // cout << "A" << endl;
       local_target_vel_ = Eigen::Vector3d::Zero();
     }
     else
     {
       local_target_vel_ = planner_manager_->global_data_.getVelocity(target_t);
-      // cout << "AA" << endl;
     }
   }
 

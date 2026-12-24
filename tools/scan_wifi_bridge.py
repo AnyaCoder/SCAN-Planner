@@ -18,11 +18,13 @@ import threading
 import time
 import traceback
 import zlib
+from typing import NamedTuple, Optional
 from urllib.request import urlopen
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.handle import InvalidHandle
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import deserialize_message, serialize_message
@@ -111,7 +113,9 @@ UPLINK = [
     ),
     Topic("/grid_map/sliding_map_bbox", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/goal_point", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
-    Topic("/self_inflation", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
+    # The two cylinder markers share a topic and expire after 0.2 s.
+    # A per-topic throttle would drop the rear marker in each pair.
+    Topic("/self_inflation", "visualization_msgs/msg/Marker", Marker),
     Topic("/global_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/optimal_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/quad_0/path", "nav_msgs/msg/Path", Path, "reliable", 0.20),
@@ -186,10 +190,15 @@ def is_heavy_topic(topic):
     return topic in HEAVY_TOPIC_NAMES
 
 
-EncodedFrame = collections.namedtuple(
-    "EncodedFrame",
-    ("topic", "wire", "heavy"),
-)
+class EncodedFrame(NamedTuple):
+    topic: str
+    wire: bytes
+    heavy: bool
+    marker_id: Optional[int] = None
+
+    @property
+    def cache_key(self):
+        return self.topic, self.marker_id
 
 
 def make_qos(profile):
@@ -286,7 +295,6 @@ class ClientSession:
         self._heavy_pending = collections.OrderedDict()
         self._fast_burst = 0
         self._fast_burst_limit = 8
-        self._writer = None
         self.sent = 0
 
     def accepts(self, topic):
@@ -301,8 +309,9 @@ class ClientSession:
             pending = (
                 self._heavy_pending if frame.heavy else self._fast_pending
             )
-            pending[frame.topic] = frame
-            pending.move_to_end(frame.topic)
+            key = frame.cache_key
+            pending[key] = frame
+            pending.move_to_end(key)
             self._condition.notify()
 
     def pop(self, timeout):
@@ -326,12 +335,11 @@ class ClientSession:
             return self._heavy_pending.popitem(last=False)[1]
 
     def start(self):
-        self._writer = threading.Thread(
+        threading.Thread(
             target=self._write_loop,
             name="bridge-client-%s" % (self.peer,),
             daemon=True,
-        )
-        self._writer.start()
+        ).start()
 
     def _write_loop(self):
         while not self.stop_event.is_set() and rclpy.ok():
@@ -417,10 +425,10 @@ class FrameStore:
         ]
 
     def push(self, frame, persistent=False):
-        topic = frame.topic
+        key = frame.cache_key
         with self._lock:
-            self._latest[topic] = (time.monotonic(), frame, persistent)
-            self._latest.move_to_end(topic)
+            self._latest[key] = (time.monotonic(), frame, persistent)
+            self._latest.move_to_end(key)
             sessions = tuple(self._sessions)
         for session in sessions:
             session.offer(frame)
@@ -575,10 +583,11 @@ class ServerNode(Node):
         persistent = spec.profile == "latched"
         if not persistent and not self.store.wants(spec.name):
             return
-        now = time.monotonic()
-        if spec.interval > 0.0 and now - self.last_emit.get(spec.name, 0.0) < spec.interval:
-            return
-        self.last_emit[spec.name] = now
+        if spec.interval > 0.0:
+            now = time.monotonic()
+            if now - self.last_emit.get(spec.name, 0.0) < spec.interval:
+                return
+            self.last_emit[spec.name] = now
         try:
             if isinstance(msg, (bytes, bytearray, memoryview)):
                 payload = bytes(msg)
@@ -588,6 +597,11 @@ class ServerNode(Node):
                 if self._persistent_payloads.get(spec.name) == payload:
                     return
                 self._persistent_payloads[spec.name] = payload
+            # Keep both cylinders through coalescing and reconnect snapshots.
+            marker_id = None
+            if spec.name == "/self_inflation":
+                marker = msg if isinstance(msg, Marker) else deserialize_message(payload, Marker)
+                marker_id = marker.id
             frame = EncodedFrame(
                 spec.name,
                 encode_frame(
@@ -597,6 +611,7 @@ class ServerNode(Node):
                     spec.compress,
                 ),
                 is_heavy_topic(spec.name),
+                marker_id,
             )
             self.store.push(frame, persistent)
         except Exception:
@@ -680,6 +695,18 @@ def serve_connection(conn, peer, node):
         )
 
 
+def spin_server(executor, logger):
+    while rclpy.ok():
+        try:
+            executor.spin()
+            return
+        except InvalidHandle:
+            # Foxy may still have a queued take for a just-released subscription.
+            # The executor removes the failed future before propagating its error.
+            if rclpy.ok():
+                logger.warning("Discarded a stale subscription callback after disconnect")
+
+
 def run_server(args):
     rclpy.init()
     node = ServerNode()
@@ -688,7 +715,8 @@ def run_server(args):
     }
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(node)
-    spin_thread = threading.Thread(target=executor.spin, daemon=True)
+    spin_thread = threading.Thread(
+        target=spin_server, args=(executor, node.get_logger()), daemon=True)
     spin_thread.start()
 
     server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -863,6 +891,11 @@ class ClientNode(Node):
                 publisher = self.create_publisher(message_cls, topic, qos)
                 self._topic_publishers[topic] = publisher
         message = deserialize_message(payload, message_cls)
+        # A paired footprint can arrive later than its 200 ms ROS lifetime.
+        # Keep a finite expiry so a disconnected viewer drops stale markers.
+        if (topic == "/self_inflation" and message.lifetime.sec == 0
+                and message.lifetime.nanosec == 200_000_000):
+            message.lifetime.nanosec = 900_000_000
         publisher.publish(message)
 
 

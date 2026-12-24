@@ -66,6 +66,52 @@ docker compose exec foxy bash -lc '
 ```
 
 Without `SCAN_SIM_EPISODE`, the existing zero start pose is unchanged.
+The virtual launch uses `$SCAN_SIM_DATA_ROOT/astra/sim/scenes/go2_room.obj`
+for the default room and the episode scene cache for MP3D. The kinematic
+node clips triangles to a fixed body height once at startup. It checks both swept
+cylinders before integrating commands, including lateral motion and turns.
+The simulator overrides the planner's radius and offset in
+`sim/config/virtual_runtime.yaml`. The planner, RViz markers and motion
+checks share those horizontal dimensions. Both radii are 0.215 m.
+The centers are +0.165 and −0.235 m along the base x axis. The front
+disc covers the calibrated camera and folded front legs. The rear disc
+covers the bent rear knees in the standing pose. The overlap is 0.158 m
+wide at the narrowest point, covering the 0.0935 m URDF trunk box.
+Legs can extend outside these discs while walking. The rounded ends give
+an overall length of 0.83 m and maximum width of 0.43 m. Allow extra
+clearance for the 5 cm grid and steering. Near obstacles the simulator
+refines the swept intervals to reduce false stops. The contact slab is
+−0.32 to +0.08 m relative to the base, leaving 8 cm for floor variation.
+The planning inflation and RViz markers retain their 0.50 m height.
+Standalone launches without
+`collision_scene` keep free integration.
+
+From the Foxy workspace root, run the ROS-independent geometry checks with
+
+```bash
+mkdir -p build
+g++ -std=c++17 -O3 -I/usr/include/eigen3 sim/tests/test_go2_collision.cpp -o build/test_go2_collision
+build/test_go2_collision ~/Astra/astra/sim/scenes/go2_room.obj
+```
+
+## Workstation viewer
+
+The simulated Astra page runs at `http://10.126.56.7:10002/` on the A4000
+with `ASTRA_WEB_HOST=10.126.56.7` and `--port 10002`. The workstation's
+`127.0.0.1:10002` belongs to the physical robot. Run these commands from
+the Foxy workspace root with the virtual bridge listening on the A4000.
+Keep all three processes in the same isolated domain.
+
+```bash
+source /opt/ros/foxy/setup.bash
+source install/local_setup.bash
+export ROS_DOMAIN_ID=87 RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
+export CYCLONEDDS_URI="file://$HOME/.config/ros2/cyclonedds.xml"
+unset ROS_LOCALHOST_ONLY
+/usr/bin/python3 tools/scan_wifi_bridge.py --client --host 10.126.56.7 --port 9000 --topics rviz &
+ASTRA_STATE_URL=http://10.126.56.7:10002/state /usr/bin/python3 ~/Astra/tools/astra_rviz_candidates.py &
+rviz2 -d "$PWD/src/planner/plan_manage/launch/default_real.rviz"
+```
 
 ## Build and start
 

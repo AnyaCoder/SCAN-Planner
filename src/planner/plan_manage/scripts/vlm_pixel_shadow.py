@@ -50,7 +50,7 @@ from vlm_common import (
     query_json,
 )
 from vlm_ground_projection import (
-    estimate_lidar_ray_depth,
+    estimate_lidar_ray_depth as estimate_lidar_ray_depth,
     ground_intersection as intersect_ground,
     ground_plane,
     lidar_target_for_ray as refine_lidar_target,

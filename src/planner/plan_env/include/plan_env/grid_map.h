@@ -8,8 +8,6 @@
 #include <cmath>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
-#include <limits>
-#include <random>
 #include <nav_msgs/msg/odometry.hpp>
 #include <queue>
 #include <rclcpp/rclcpp.hpp>
@@ -36,18 +34,6 @@
 #define logit(x) (log((x) / (1 - (x))))
 
 using namespace std;
-// voxel hashing
-template <typename T>
-struct matrix_hash {
-  std::size_t operator()(T const& matrix) const {
-    size_t seed = 0;
-    for (size_t i = 0; i < matrix.size(); ++i) {
-      auto elem = *(matrix.data() + i);
-      seed ^= std::hash<typename T::Scalar>()(elem) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
-    }
-    return seed;
-  }
-};
 
 // constant parameters
 
@@ -62,7 +48,7 @@ struct MappingParameters {
   Eigen::Vector3d local_update_range_;
   double resolution_, resolution_inv_;
   double obstacles_inflation_z_up, obstacles_inflation_z_down;
-  double double_cylinder_radius_, double_cylinder_offset_;
+  double double_cylinder_radius_, double_cylinder_offset_, double_cylinder_shift_{0.0};
   bool map_sliding_en_;
   double map_sliding_thresh_;
   int map_sliding_thresh_vox_;
@@ -84,11 +70,10 @@ struct MappingParameters {
   double p_hit_, p_miss_, p_min_, p_max_, p_occ_;  // occupancy probability
   double prob_hit_log_, prob_miss_log_, clamp_min_log_, clamp_max_log_,
       min_occupancy_log_;                   // logit of occupancy probability
-  double min_ray_length_, max_ray_length_;  // range of doing raycasting
+  double max_ray_length_;  // range of doing raycasting
 
-  /* visualization and computation time display */
+  /* visualization */
   double vis_height_, ground_height_;
-  bool show_occ_time_;
 
   /* mapping sensor input */
   string sensor_type_;
@@ -116,18 +101,17 @@ struct MappingData {
   Eigen::Vector3d ray_pos_;
   Eigen::Quaterniond ray_q_;
   Eigen::Vector3d sliding_map_frame_pos_;
-  double body_yaw_ = std::numeric_limits<double>::quiet_NaN();
 
   // depth image data
 
   cv::Mat depth_image_;
-  int image_cnt_;
+
   // flags of map state
 
   bool occ_need_update_;
   bool use_cloud_update_;
   bool has_first_depth_;
-  bool has_ray_pose_, has_cloud_;
+  bool has_ray_pose_;
 
   // depth image projected point cloud
 
@@ -145,10 +129,6 @@ struct MappingData {
 
   Eigen::Vector3i local_bound_min_, local_bound_max_;
 
-  // computation time
-
-  double fuse_time_, max_fuse_time_;
-  int update_num_;
   double last_raycast_time_;
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
@@ -187,10 +167,9 @@ public:
   void initMap(rclcpp::Node* node);
 
   void publishMap();
-  void publishMapInflate(bool all_info = false);
+  void publishMapInflate(bool = false);
 
   void publishUnknown();
-  void publishDepth();
   void publishDepthCloud();
   void publishSlidingMapBBox();
   void publishSlidingMapFrame();
@@ -200,7 +179,6 @@ public:
   void getRegion(Eigen::Vector3d& ori, Eigen::Vector3d& size);
   inline double getResolution();
   Eigen::Vector3d getOrigin();
-  int getVoxelNum();
 
   typedef std::shared_ptr<GridMap> Ptr;
 
@@ -226,7 +204,6 @@ private:
   void projectDepthImage();
   void raycastProcess();
 
-  inline void inflatePoint(const Eigen::Vector3i& pt, int inf_step_xy, int inf_step_z_up, int inf_step_z_down, vector<Eigen::Vector3i>& pts);
   int getCylinderOccupancy(const Eigen::Vector3d& pos);
   inline int getLocalIndex(int id, int dim) const;
   inline int toAddressLocal(const Eigen::Vector3i& id_l) const;
@@ -248,10 +225,6 @@ private:
                             std::vector<char>& flag_buffer,
                             const std::vector<char>* ignore_mask);
 
-  // typedef message_filters::sync_policies::ExactTime<sensor_msgs::Image,
-  // nav_msgs::Odometry> SyncPolicyImageOdom; typedef
-  // message_filters::sync_policies::ExactTime<sensor_msgs::Image,
-  // nav_msgs::Odometry> SyncPolicyImagePose;
   typedef message_filters::sync_policies::ApproximateTime<sensor_msgs::msg::Image, nav_msgs::msg::Odometry>
       SyncPolicyImagePose;
   typedef shared_ptr<message_filters::Synchronizer<SyncPolicyImagePose>> SynchronizerImagePose;
@@ -273,11 +246,6 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr extrinsic_pose_pub_;
   rclcpp::TimerBase::SharedPtr occ_timer_, vis_timer_, decay_timer_;
   std::unordered_map<uint64_t, double> last_hit_time_global_;
-
-  //
-  uniform_real_distribution<double> rand_noise_;
-  normal_distribution<double> rand_noise2_;
-  default_random_engine eng_;
 };
 
 /* ============================== definition of inline function
@@ -415,40 +383,6 @@ inline void GridMap::posToIndex(const Eigen::Vector3d& pos, Eigen::Vector3i& id)
 
 inline void GridMap::indexToPos(const Eigen::Vector3i& id, Eigen::Vector3d& pos) {
   for (int i = 0; i < 3; ++i) pos(i) = (id(i) + 0.5) * mp_.resolution_;
-}
-
-inline void GridMap::inflatePoint(const Eigen::Vector3i& pt, int inf_step_xy, int inf_step_z_up, int inf_step_z_down, vector<Eigen::Vector3i>& pts) {
-
-  /* ---------- + shape inflate ---------- */
-  // for (int x = -step; x <= step; ++x)
-  // {
-  //   if (x == 0)
-  //     continue;
-  //   pts[num++] = Eigen::Vector3i(pt(0) + x, pt(1), pt(2));
-  // }
-  // for (int y = -step; y <= step; ++y)
-  // {
-  //   if (y == 0)
-  //     continue;
-  //   pts[num++] = Eigen::Vector3i(pt(0), pt(1) + y, pt(2));
-  // }
-  // for (int z = -1; z <= 1; ++z)
-  // {
-  //   pts[num++] = Eigen::Vector3i(pt(0), pt(1), pt(2) + z);
-  // }
-
-  /* ---------- all inflate ---------- */
-  pts.clear();
-  for (int x = -inf_step_xy; x <= inf_step_xy; ++x)
-    for (int y = -inf_step_xy; y <= inf_step_xy; ++y)
-    {
-      if (std::sqrt(x * x + y * y) > inf_step_xy)
-        continue;
-
-      for (int z = -inf_step_z_down; z <= inf_step_z_up; ++z) {
-        pts.push_back(Eigen::Vector3i(pt(0) + x, pt(1) + y, pt(2) + z));
-      }
-    }
 }
 
 inline double GridMap::getResolution() { return mp_.resolution_; }

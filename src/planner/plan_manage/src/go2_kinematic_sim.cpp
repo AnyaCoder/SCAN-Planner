@@ -14,6 +14,7 @@
 #include <tf2_geometry_msgs/tf2_geometry_msgs.h>
 #endif
 #include <tf2_ros/transform_broadcaster.h>
+#include "go2_collision.hpp"
 
 namespace scan_planner
 {
@@ -34,6 +35,22 @@ public:
     publish_tf_ = declare_parameter<bool>("publish_tf", false);
     frame_id_ = declare_parameter<std::string>("frame_id", "world");
     child_frame_id_ = declare_parameter<std::string>("child_frame_id", "base");
+    const auto path = declare_parameter<std::string>("collision_scene", "");
+    if (!path.empty())
+    {
+      collision_ = std::make_unique<Go2Collision>(
+          z_, declare_parameter<double>("collision_radius", 0.215),
+          declare_parameter<double>("collision_offset", 0.20),
+          declare_parameter<double>("collision_down", 0.4),
+          declare_parameter<double>("collision_up", 0.1),
+          declare_parameter<double>("collision_shift", -0.035),
+          declare_parameter<double>("collision_height", 0.4));
+      collision_->load(path, declare_parameter<std::vector<double>>(
+          "collision_transform", std::vector<double>{}));
+      if (collision_->collides(x_, y_, yaw_))
+        throw std::runtime_error("Go2 start pose intersects collision scene");
+      RCLCPP_INFO(get_logger(), "Go2 collision scene loaded: %s", path.c_str());
+    }
 
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("body_pose", 100);
@@ -65,7 +82,7 @@ private:
     last_cmd_time_ = now();
   }
 
-  void publishOdom(const rclcpp::Time &stamp)
+  void publishOdom(const rclcpp::Time &stamp, double vx_world, double vy_world, double yaw_rate)
   {
     tf2::Quaternion quaternion;
     quaternion.setRPY(0.0, 0.0, yaw_);
@@ -78,9 +95,9 @@ private:
     odom.pose.pose.position.y = y_;
     odom.pose.pose.position.z = z_;
     odom.pose.pose.orientation = orientation;
-    odom.twist.twist.linear.x = vx_world_;
-    odom.twist.twist.linear.y = vy_world_;
-    odom.twist.twist.angular.z = vyaw_cmd_;
+    odom.twist.twist.linear.x = vx_world;
+    odom.twist.twist.linear.y = vy_world;
+    odom.twist.twist.angular.z = yaw_rate;
     odom_pub_->publish(odom);
 
     if (publish_tf_)
@@ -107,12 +124,18 @@ private:
       vx = vy = wz = 0.0;
     const double c = std::cos(yaw_);
     const double s = std::sin(yaw_);
-    vx_world_ = c * vx - s * vy;
-    vy_world_ = s * vx + c * vy;
-    x_ += vx_world_ * dt;
-    y_ += vy_world_ * dt;
+    double vx_world = c * vx - s * vy;
+    double vy_world = s * vx + c * vy;
+    if (collision_ && collision_->blocked(
+        x_, y_, yaw_, vx_world * dt, vy_world * dt, wz * dt))
+    {
+      vx_world = vy_world = wz = 0.0;
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Go2 motion blocked by scene");
+    }
+    x_ += vx_world * dt;
+    y_ += vy_world * dt;
     yaw_ = normalizeAngle(yaw_ + wz * dt);
-    publishOdom(current_time);
+    publishOdom(current_time, vx_world, vy_world, wz);
   }
 
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
@@ -121,7 +144,7 @@ private:
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   double x_{0.0}, y_{0.0}, z_{0.3}, yaw_{0.0};
   double vx_cmd_{0.0}, vy_cmd_{0.0}, vyaw_cmd_{0.0};
-  double vx_world_{0.0}, vy_world_{0.0};
+  std::unique_ptr<Go2Collision> collision_;
   double max_vx_{0.75}, max_vy_{0.35}, max_vyaw_{1.0}, cmd_timeout_{0.3};
   bool publish_tf_{false};
   std::string frame_id_, child_frame_id_;

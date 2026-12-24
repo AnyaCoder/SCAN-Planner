@@ -1,5 +1,6 @@
 """Run the virtual SCAN-Planner stack with the original planner and controller."""
 
+import fcntl
 import os
 from pathlib import Path
 import sys
@@ -22,7 +23,7 @@ from episode import load_episode_manifest  # noqa: E402
 def _write_episode_parameters(episode) -> str:
     # Foxy mangles these floats when passed directly; one stable file avoids
     # accumulating random parameter files across launches.
-    path = "/tmp/sim_episode_parameters.yaml"
+    path = str(SIM_ROOT / "run" / "sim_episode_parameters.yaml")
     document = {
         "go2_kinematic_sim": {
             "ros__parameters": {
@@ -30,6 +31,8 @@ def _write_episode_parameters(episode) -> str:
                 "init_y": episode.start_position[1],
                 "init_z": episode.start_position[2],
                 "init_yaw": episode.start_yaw,
+                "collision_scene": str(episode.scene_cache),
+                "collision_transform": list(episode.world_from_scene),
             },
         },
     }
@@ -39,6 +42,26 @@ def _write_episode_parameters(episode) -> str:
 
 
 def _launch_setup(context):
+    # The pose file and LiDAR socket are shared across ROS domains.
+    # Hold the lock for the lifetime of the launch service.
+    run_dir = SIM_ROOT / "run"
+    run_dir.mkdir(exist_ok=True)
+    lock = (run_dir / "virtual_stack.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        lock.close()
+        raise RuntimeError("Virtual SCAN stack is already running") from exc
+    # A launch started before this guard also owns the shared pose writer.
+    for entry in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            executable = entry.read_bytes().split(b"\0", 1)[0]
+        except OSError:
+            continue
+        if executable.endswith(b"/virtual_scan_sensor"):
+            lock.close()
+            raise RuntimeError("Virtual SCAN sensor is already running")
+    context._scan_virtual_stack_lock = lock
     scan_share = Path(get_package_share_directory("scan_planner"))
     planner_yaml = str(scan_share / "config" / "planner.yaml")
     controllers_yaml = str(scan_share / "config" / "controllers.yaml")
@@ -53,10 +76,26 @@ def _launch_setup(context):
     bridge_port = LaunchConfiguration("bridge_port").perform(context).strip()
     if not bridge_port.isdigit() or not 0 < int(bridge_port) < 65536:
         raise ValueError("bridge_port must be between 1 and 65535")
-    initial_parameters = []
+    with open(planner_yaml, encoding="utf-8") as stream:
+        grid = yaml.safe_load(stream)["scan_planner_node"]["ros__parameters"]
+    with open(runtime_overrides, encoding="utf-8") as stream:
+        grid.update(yaml.safe_load(stream)["scan_planner_node"]["ros__parameters"])
+    initial_parameters = [{
+        "collision_radius": grid["grid_map.double_cylinder_radius"],
+        "collision_offset": grid["grid_map.double_cylinder_offset"],
+        "collision_shift": grid.get("grid_map.double_cylinder_shift", 0.0),
+        "collision_height": grid["grid_map.body_height"],
+        "collision_down": grid["grid_map.obstacles_inflation_z_down"],
+        "collision_up": grid["grid_map.obstacles_inflation_z_up"],
+    }]
     if episode_path:
         episode = load_episode_manifest(episode_path)
         initial_parameters.append(_write_episode_parameters(episode))
+    else:
+        root = Path(os.getenv("SCAN_SIM_DATA_ROOT", "/data/AnyaCoder/Astra-runtime"))
+        initial_parameters.append({
+            "collision_scene": str(root / "astra/sim/scenes/go2_room.obj"),
+        })
 
     nodes = [
         Node(

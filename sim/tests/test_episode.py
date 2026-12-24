@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+import yaml
 from pathlib import Path
 import sys
 
@@ -36,6 +37,17 @@ def _manifest(start_yaw=1.0471975511965976):
 
 
 class EpisodeManifestTests(unittest.TestCase):
+    def test_virtual_footprint_is_attached_to_planner(self):
+        launch = SIM_ROOT / "launch" / "virtual_stack.launch.py"
+        compile(launch.read_text(), str(launch), "exec")
+        config = yaml.safe_load((SIM_ROOT / "config" / "virtual_runtime.yaml").read_text())
+        params = config["scan_planner_node"]["ros__parameters"]
+        offset = params["grid_map.double_cylinder_offset"]
+        shift = params["grid_map.double_cylinder_shift"]
+        self.assertAlmostEqual(shift + offset, .165)
+        self.assertAlmostEqual(shift - offset, -.235)
+        self.assertAlmostEqual(params["grid_map.double_cylinder_radius"], .215)
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)

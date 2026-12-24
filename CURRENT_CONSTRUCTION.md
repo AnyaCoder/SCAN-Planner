@@ -1,6 +1,6 @@
 # 当前施工：长程任务导航
 
-更新日期：2026-12-23
+更新日期：2026-12-24
 
 当前可运行的自动导航入口是“Jev 快慢导航”。Jev 负责从程序生成的
 `HIT/MID` 地面点中选点，程序负责反投影并把点交给 SCAN，VLM 负责管理子任务、
@@ -47,6 +47,44 @@ host 服务用其中的 `world_from_scene` 和 `scene/textures` 缓存渲染点�
 与 Habitat-Sim 深度对齐。虚拟 SCAN 起点为 `(0,0,0), yaw=60°`，5 Hz
 `/LIO/clouds_lidar` 约 4.6k 点，地面约 `z=-0.42 m`；原版规划器生成占用图、
 膨胀图和 `self_inflation` 双圆柱。
+
+### 仿真查看
+
+同一个 `sim/run` 下只运行一套虚拟 SCAN，避免两个运动学节点交替写入位姿及 TF。
+启动时使用进程文件锁，并兼容检测尚未加锁的旧实例。只切换桥接时保留原有规划器和运动学节点。
+
+工作站桥接客户端、RViz 和候选点发布器使用独立 ROS 域。桥接程序
+`tools/scan_wifi_bridge.py` 对 `/self_inflation` 取消按话题限频，按 ID 分开保存
+前后圆柱的待发送消息和重连快照。客户端将原 200 ms 的圆柱显示寿命延至
+900 ms，断流后仍会过期。规划和碰撞检测不依赖此显示寿命。
+仿真启动生成的 episode 参数保存在 `sim/run/sim_episode_parameters.yaml`。
+`default_real.rviz` 订阅 `/astra/candidates`，发布器通过
+`ASTRA_STATE_URL=http://10.126.56.7:10002/state` 读取仿真数据。
+A4000 仿真网页固定使用 `http://10.126.56.7:10002/`。未设置该变量时，
+候选点发布器仍读取工作站本地 `127.0.0.1:10002` 的真机数据。
+Foxy 在客户端断开后可能仍有排队的订阅回调。服务端遇到已释放句柄的
+`InvalidHandle` 时恢复执行器循环，其他执行器错误继续向外传播。
+
+### 虚拟机身接触检查
+
+按前置相机和站立时弯曲的前腿、后膝拟合两端，腰部保留约 15.8 cm 宽，
+覆盖 URDF 躯干碰撞盒。虚拟启动时给运动学节点加载同一份 MP3D 几何和变换，默认房间读取
+`go2_room.obj`。虚拟规划、RViz 和运动学节点共用 `sim/config/virtual_runtime.yaml`
+中的双圆柱水平参数，圆心相对基座向前 0.165 m、向后 0.235 m，半径 0.215 m。
+积分前检查两个圆心扫过的范围，接近障碍时细分运动段，碰撞时保持位姿，
+里程计速度归零。接触检测垂直范围为
+基座以下 0.32 m 至以上 0.08 m，预留 8 cm 地面起伏。采用固定高度，
+迈步时部分腿脚可能伸出。未模拟腿部关节碰撞和上下楼。规划膨胀与 RViz
+标记保留 0.50 m 高度。真机 planner.yaml 参数保持原样。
+
+静态检查后，场景文件头字段显式初始化，扫掠检查共用左右半段的递归逻辑。
+回归覆盖站姿两端、窄腰、薄墙、转身和 44 cm 直走廊。
+
+增量清理移除了未调用的旧膨胀函数、噪声生成器和只写不读的状态字段。
+保留旧启动配置使用的 `grid_map.show_occ_time` 参数及 ROS 订阅句柄。
+桥接仅为限频话题记录发送时间。Foxy 隔离构建后，`plan_env` 和
+`scan_planner` 共 34 项测试、`sim/tests` 下 9 项 Python 测试及独立双柱
+碰撞测试通过。涉及 C++ 类布局变化，部署时须一起重建依赖包。
 
 ## Go2 可选任务回执接口
 
@@ -683,7 +721,7 @@ source /opt/ros/foxy/setup.bash
 colcon build --packages-select plan_env path_searching bspline_opt traj_utils scan_planner --symlink-install
 colcon test --packages-select plan_env --event-handlers console_direct+ --return-code-on-test-failure
 /usr/bin/python3 -m pytest -q src/planner/plan_manage/test
-/usr/bin/python3 -m pytest -q debug/tests/test_scan_wifi_bridge.py
+/usr/bin/python3 -m pytest -q sim/tests
 ```
 
 真机启动与停止使用：

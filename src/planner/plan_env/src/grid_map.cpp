@@ -53,6 +53,7 @@ void GridMap::initMap(rclcpp::Node *node)
   load_parameter(node_, "grid_map.obstacles_inflation_z_down", mp_.obstacles_inflation_z_down, -1.0);
   load_parameter(node_, "grid_map.double_cylinder_radius", mp_.double_cylinder_radius_, -1.0);
   load_parameter(node_, "grid_map.double_cylinder_offset", mp_.double_cylinder_offset_, 0.0);
+  load_parameter(node_, "grid_map.double_cylinder_shift", mp_.double_cylinder_shift_, 0.0);
   load_parameter(node_, "grid_map.map_sliding_en", mp_.map_sliding_en_, true);
   load_parameter(node_, "grid_map.map_sliding_thresh", mp_.map_sliding_thresh_, mp_.resolution_);
   load_parameter(node_, "grid_map.obstacle_decay_en", mp_.obstacle_decay_en_, true);
@@ -82,7 +83,9 @@ void GridMap::initMap(rclcpp::Node *node)
   load_parameter(node_, "grid_map.max_ray_length", mp_.max_ray_length_, -0.1);
 
   load_parameter(node_, "grid_map.vis_height", mp_.vis_height_, 0.3);
-  load_parameter(node_, "grid_map.show_occ_time", mp_.show_occ_time_, false);
+  // Keep the legacy parameter available to existing launch profiles.
+  if (!node_->has_parameter("grid_map.show_occ_time"))
+    node_->declare_parameter<bool>("grid_map.show_occ_time", false);
 
   load_parameter(node_, "grid_map.frame_id", mp_.frame_id_, string("world"));
   load_parameter(node_, "grid_map.sliding_map_frame_id", mp_.sliding_map_frame_id_, string("sliding_map"));
@@ -209,23 +212,13 @@ void GridMap::initMap(rclcpp::Node *node)
   md_.use_cloud_update_ = false;
   md_.has_first_depth_ = false;
   md_.has_ray_pose_ = false;
-  md_.has_cloud_ = false;
-  md_.image_cnt_ = 0;
   md_.ray_pos_.setZero();
   md_.sliding_map_frame_pos_.setZero();
   md_.ray_q_ = Eigen::Quaterniond::Identity();
 
-  md_.fuse_time_ = 0.0;
-  md_.update_num_ = 0;
-  md_.max_fuse_time_ = 0.0;
   md_.last_raycast_time_ = 0.0;
   md_.local_bound_min_ = mp_.map_bound_min_idx_;
   md_.local_bound_max_ = mp_.map_bound_max_idx_;
-
-  // rand_noise_ = uniform_real_distribution<double>(-0.2, 0.2);
-  // rand_noise2_ = normal_distribution<double>(0, 0.2);
-  // random_device rd;
-  // eng_ = default_random_engine(rd());
 }
 
 void GridMap::updateMapBoundaryFromIndex()
@@ -264,8 +257,9 @@ void GridMap::rebuildInflationOffsets()
 
 int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw)
 {
-  const Eigen::Vector3d offset = mp_.double_cylinder_offset_ *
-      Eigen::Vector3d(std::cos(yaw), std::sin(yaw), 0.0);
+  const Eigen::Vector3d heading(std::cos(yaw), std::sin(yaw), 0.0);
+  pos += mp_.double_cylinder_shift_ * heading;
+  const Eigen::Vector3d offset = mp_.double_cylinder_offset_ * heading;
   // The robot footprint keeps its full radius at every heading.
   const int front = getCylinderOccupancy(pos + offset);
   return front != 0 ? front : getCylinderOccupancy(pos - offset);
@@ -530,20 +524,15 @@ int GridMap::setCacheOccupancy(Eigen::Vector3d pos, int occ)
 
 void GridMap::projectDepthImage()
 {
-  // md_.proj_points_.clear();
   md_.proj_points_cnt = 0;
 
   uint16_t *row_ptr;
-  // int cols = current_img_.cols, rows = current_img_.rows;
   int cols = md_.depth_image_.cols;
   int rows = md_.depth_image_.rows;
 
   double depth;
 
   Eigen::Matrix3d sensor_r = md_.ray_q_.toRotationMatrix();
-
-  // cout << "rotate: " << md_.ray_q_.toRotationMatrix() << endl;
-  // std::cout << "pos in proj: " << md_.ray_pos_ << std::endl;
 
   if (!md_.has_first_depth_)
   {
@@ -564,10 +553,6 @@ void GridMap::projectDepthImage()
       depth = raw_depth * inv_factor;
       row_ptr = row_ptr + mp_.skip_pixel_;
 
-      // filter depth
-      // depth += rand_noise_(eng_);
-      // if (depth > 0.01) depth += rand_noise2_(eng_);
-
       if (raw_depth == 0)
       {
         depth = mp_.max_ray_length_ + 0.1;
@@ -587,10 +572,6 @@ void GridMap::projectDepthImage()
       pt_cur(2) = depth;
 
       pt_world = sensor_r * pt_cur + md_.ray_pos_;
-      // if (!isInMap(pt_world)) {
-      //   pt_world = closetPointInMap(pt_world, md_.ray_pos_);
-      // }
-
       md_.proj_points_[md_.proj_points_cnt++] = pt_world;
     }
   }
@@ -598,7 +579,6 @@ void GridMap::projectDepthImage()
 
 void GridMap::raycastProcess()
 {
-  // if (md_.proj_points_.size() == 0)
   if (md_.proj_points_cnt == 0)
     return;
 
@@ -724,7 +704,7 @@ void GridMap::raycastProcess()
   boundIndex(min_id);
   boundIndex(max_id);
 
-  // std::cout << "cache all: " << md_.cache_voxel_.size() << std::endl;
+
   const double hit_time = node_->now().seconds();
 
   while (!md_.cache_voxel_.empty())
@@ -796,7 +776,7 @@ void GridMap::visCallback()
 {
 
   publishMap();
-  publishMapInflate(true);
+  publishMapInflate();
   publishSlidingMapFrame();
   publishSlidingMapBBox();
   publishDepthCloud();
@@ -807,27 +787,9 @@ void GridMap::updateOccupancyCallback()
   if (!md_.occ_need_update_)
     return;
 
-  /* update occupancy */
-  // ros::Time t1, t2, t3, t4;
-  // t1 = ros::Time::now();
-
   if (!md_.use_cloud_update_)
     projectDepthImage();
-  // t2 = ros::Time::now();
   raycastProcess();
-  // t3 = ros::Time::now();
-
-  // t4 = ros::Time::now();
-
-  // cout << setprecision(7);
-  // cout << "t2=" << (t2-t1).toSec() << " t3=" << (t3-t2).toSec() << " t4=" << (t4-t3).toSec() << endl;;
-
-  // md_.fuse_time_ += (t2 - t1).toSec();
-  // md_.max_fuse_time_ = max(md_.max_fuse_time_, (t2 - t1).toSec());
-
-  // if (mp_.show_occ_time_)
-  //   ROS_WARN("Fusion: cur t = %lf, avg t = %lf, max t = %lf", (t2 - t1).toSec(),
-  //            md_.fuse_time_ / md_.update_num_, md_.max_fuse_time_);
 
   md_.occ_need_update_ = false;
   md_.use_cloud_update_ = false;
@@ -884,8 +846,6 @@ void GridMap::depthPoseCallback(sensor_msgs::msg::Image::ConstSharedPtr img,
   }
   cv_ptr->image.copyTo(md_.depth_image_);
 
-  // std::cout << "depth: " << md_.depth_image_.cols << ", " << md_.depth_image_.rows << std::endl;
-
   /* get pose */
   const geometry_msgs::msg::Pose &sensor_pose = pose->pose.pose;
   Eigen::Quaterniond ray_q(sensor_pose.orientation.w, sensor_pose.orientation.x,
@@ -922,7 +882,6 @@ void GridMap::depthPoseCallback(sensor_msgs::msg::Image::ConstSharedPtr img,
   if (isInMap(md_.ray_pos_))
   {
     md_.has_ray_pose_ = true;
-    md_.update_num_ += 1;
     md_.occ_need_update_ = true;
   }
   else
@@ -964,9 +923,6 @@ void GridMap::slidingMapFrameCallback(nav_msgs::msg::Odometry::ConstSharedPtr po
 {
   const geometry_msgs::msg::Point &pos = pose->pose.pose.position;
   md_.sliding_map_frame_pos_ = Eigen::Vector3d(pos.x, pos.y, pos.z);
-  const auto& q = pose->pose.pose.orientation;
-  md_.body_yaw_ = std::atan2(2.0 * (q.w * q.z + q.x * q.y),
-                            q.w * q.w + q.x * q.x - q.y * q.y - q.z * q.z);
 }
 
 void GridMap::cloudCallback(sensor_msgs::msg::PointCloud2::ConstSharedPtr img)
@@ -983,10 +939,7 @@ void GridMap::cloudCallback(sensor_msgs::msg::PointCloud2::ConstSharedPtr img)
 
   pcl::PointCloud<pcl::PointXYZ> latest_cloud;
   pcl::fromROSMsg(*img, latest_cloud);
-
-  md_.has_cloud_ = true;
-
-  if (latest_cloud.points.size() == 0)
+  if (latest_cloud.empty())
     return;
 
   const Eigen::Matrix3d sensor_r = md_.ray_q_.toRotationMatrix();
@@ -998,9 +951,8 @@ void GridMap::cloudCallback(sensor_msgs::msg::PointCloud2::ConstSharedPtr img)
 
   md_.proj_points_cnt = 0;
 
-  for (size_t i = 0; i < latest_cloud.points.size(); ++i)
+  for (const auto &pt : latest_cloud.points)
   {
-    const pcl::PointXYZ &pt = latest_cloud.points[i];
     if (!std::isfinite(pt.x) || !std::isfinite(pt.y) || !std::isfinite(pt.z))
       continue;
 
@@ -1077,7 +1029,7 @@ void GridMap::publishMap()
   map_pub_->publish(cloud_msg);
 }
 
-void GridMap::publishMapInflate(bool all_info)
+void GridMap::publishMapInflate(bool)
 {
 
   if (map_inf_pub_->get_subscription_count() == 0)
@@ -1117,8 +1069,6 @@ void GridMap::publishMapInflate(bool all_info)
   pcl::toROSMsg(cloud, cloud_msg);
   cloud_msg.header.stamp = node_->now();
   map_inf_pub_->publish(cloud_msg);
-
-  // ROS_INFO("pub map");
 }
 
 void GridMap::publishSlidingMapFrame()
@@ -1238,10 +1188,6 @@ bool GridMap::odomValid() { return md_.has_ray_pose_; }
 bool GridMap::hasDepthObservation() { return md_.has_first_depth_; }
 
 Eigen::Vector3d GridMap::getOrigin() { return mp_.map_origin_; }
-
-// int GridMap::getVoxelNum() {
-//   return mp_.map_voxel_num_[0] * mp_.map_voxel_num_[1] * mp_.map_voxel_num_[2];
-// }
 
 void GridMap::getRegion(Eigen::Vector3d &ori, Eigen::Vector3d &size)
 {
