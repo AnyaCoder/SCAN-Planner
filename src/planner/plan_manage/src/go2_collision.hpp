@@ -197,7 +197,11 @@ class Go2Collision
                        double angle, double bound) const
   {
     if (!collides(x, y, yaw, bound)) return false;
-    if (bound <= 0.0001 || collides(x, y, yaw)) return true;
+    // A swept-bound hit only means that the conservative midpoint margin
+    // needs refinement. At the finest interval, report the exact footprint
+    // collision instead of treating every near miss as blocked.
+    if (bound <= 0.0001) return collides(x, y, yaw);
+    if (collides(x, y, yaw)) return true;
     const auto halfBlocked = [&](double f) {
       return intervalBlocked(x + f*dx, y + f*dy, yaw + f*angle,
                              dx/2, dy/2, angle/2, bound/2);
