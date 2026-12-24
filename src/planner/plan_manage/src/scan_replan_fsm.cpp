@@ -1346,8 +1346,9 @@ namespace scan_planner
     const int samples = std::max(1, static_cast<int>(std::ceil(std::abs(angle) / (M_PI / 36.0))));
     const double yaw = getOdomYaw();
     for (int i = 0; i <= samples; ++i)
-      if (planner_manager_->grid_map_->getInflateOccupancy(odom_pos_, yaw + angle * i / samples) != 0)
-        return "SCAN footprint intersects occupied voxels during turn";
+      if (planner_manager_->grid_map_->getRawFootprintOccupancy(
+              odom_pos_, yaw + angle * i / samples) != 0)
+        return "SCAN footprint intersects raw occupied voxels during turn";
     return {};
   }
 

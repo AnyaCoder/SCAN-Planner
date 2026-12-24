@@ -98,6 +98,16 @@ TEST_F(CollisionFootprintTest, CylinderCentersAndSidesStayBlockedAtEveryHeading)
   EXPECT_EQ(map_->getInflateOccupancy(robot_, 0.0), 1);
 }
 
+TEST_F(CollisionFootprintTest, RawFootprintQueryDoesNotUseInflatedBuffer)
+{
+  const Eigen::Vector3d front_center = robot_ +
+      0.18 * Eigen::Vector3d(1.0, 0.0, 0.0);
+  map_->setOccupancy(front_center);
+  EXPECT_EQ(map_->getRawFootprintOccupancy(robot_, 0.0), 1);
+  map_->setOccupancy(front_center, 0.0);
+  EXPECT_EQ(map_->getRawFootprintOccupancy(robot_, 0.0), 0);
+}
+
 TEST_F(CollisionFootprintTest, PublishedCloudUsesFixedInflationRadius)
 {
   map_->setOccupancy({0.825, 0.025, 1.025});

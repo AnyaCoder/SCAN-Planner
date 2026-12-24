@@ -255,6 +255,30 @@ void GridMap::rebuildInflationOffsets()
       });
 }
 
+int GridMap::getRawFootprintOccupancy(Eigen::Vector3d pos, double yaw)
+{
+  if (!isInMap(pos))
+    return -1;
+
+  const Eigen::Vector3d heading(std::cos(yaw), std::sin(yaw), 0.0);
+  pos += mp_.double_cylinder_shift_ * heading;
+  const Eigen::Vector3d offset = mp_.double_cylinder_offset_ * heading;
+  const Eigen::Vector3d centers[] = {pos + offset, pos - offset};
+  for (const Eigen::Vector3d& center : centers)
+  {
+    Eigen::Vector3i id;
+    posToIndex(center, id);
+    for (const auto& local_offset : md_.inflate_offsets_)
+    {
+      const Eigen::Vector3i occupied_id = id + local_offset;
+      if (isInMap(occupied_id) &&
+          md_.occupancy_buffer_[toAddress(occupied_id)] > mp_.min_occupancy_log_)
+        return 1;
+    }
+  }
+  return 0;
+}
+
 int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw)
 {
   const Eigen::Vector3d heading(std::cos(yaw), std::sin(yaw), 0.0);
