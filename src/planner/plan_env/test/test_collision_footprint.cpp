@@ -219,6 +219,10 @@ TEST_F(CollisionFootprintTest, PublishedCloudUsesFixedInflationRadius)
 
   cloud_.reset();
   ASSERT_TRUE(waitForCloud(cloud_));
+  EXPECT_EQ(cloud_->point_step, 16U);
+  ASSERT_EQ(cloud_->fields.size(), 4U);
+  EXPECT_EQ(cloud_->fields[3].name, "intensity");
+  EXPECT_EQ(cloud_->fields[3].offset, 12U);
   EXPECT_TRUE(cloudContains(*cloud_, forward_side));
   EXPECT_TRUE(cloudContains(*cloud_, rear_side));
   EXPECT_TRUE(cloudContains(*cloud_, {0.825, 0.025, 1.025}));

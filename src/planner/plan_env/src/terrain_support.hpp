@@ -3,6 +3,7 @@
 
 #include <Eigen/Core>
 
+#include <functional>
 #include <memory>
 
 #include <pcl/point_cloud.h>
@@ -67,10 +68,10 @@ public:
   double maxStepHeight() const;
   double stepTolerance() const;
 
-  void appendActiveSurfacePoints(
-      pcl::PointCloud<pcl::PointXYZ> &cloud,
+  void forEachActiveSurface(
       const TerrainMapGeometry &geometry,
-      double now_sec) const;
+      double now_sec,
+      const std::function<void(int, int, double)> &visitor) const;
 
 private:
   class Impl;

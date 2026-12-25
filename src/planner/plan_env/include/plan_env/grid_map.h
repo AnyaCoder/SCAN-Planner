@@ -181,9 +181,6 @@ public:
 
   void initMap(rclcpp::Node* node);
 
-  void publishMap();
-  void publishMapInflate();
-
   void publishDepthCloud();
   void publishSlidingMapBBox();
   void publishSlidingMapFrame();
@@ -202,6 +199,12 @@ private:
   MappingParameters mp_;
   MappingData md_;
   std::unique_ptr<TerrainSupport> terrain_;
+  std::vector<char> sliding_clear_mask_;
+  std::vector<int> sliding_clear_addrs_;
+  std::vector<float> occupancy_cloud_buffer_;
+  std::vector<float> inflate_cloud_buffer_;
+  sensor_msgs::msg::PointCloud2 occupancy_cloud_msg_;
+  sensor_msgs::msg::PointCloud2 inflate_cloud_msg_;
 
   // get depth image and sensor pose
   void depthPoseCallback(sensor_msgs::msg::Image::ConstSharedPtr img,
@@ -214,6 +217,7 @@ private:
   void updateOccupancyCallback();
   void decayOccupancyCallback();
   void visCallback();
+  void publishMapClouds();
 
   // main update process
   void projectDepthImage();

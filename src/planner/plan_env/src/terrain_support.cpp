@@ -2,8 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
-#include <queue>
 #include <string>
 #include <vector>
 
@@ -95,6 +95,10 @@ public:
         terrain_size, kMissingSurfaceMin);
     touched_indices_.clear();
     touched_indices_.reserve(terrain_size);
+    active_surfaces_.clear();
+    active_surfaces_.reserve(terrain_size);
+    bfs_queue_.clear();
+    bfs_queue_.reserve(terrain_size);
   }
 
   void reset()
@@ -120,6 +124,8 @@ public:
               scan_min_surface_z_buffer.end(),
               kMissingSurfaceMin);
     touched_indices_.clear();
+    active_surfaces_.clear();
+    bfs_queue_.clear();
   }
 
   int terrainIndex(int global_x, int global_y) const
@@ -156,6 +162,16 @@ public:
     observed_at_sec_buffer[index] = kMissingTime;
     scan_surface_z_buffer[index] = kMissingSurface;
     scan_min_surface_z_buffer[index] = kMissingSurfaceMin;
+  }
+
+  void clearActiveSurfaces()
+  {
+    for (const auto &cell : active_surfaces_)
+    {
+      valid_buffer[cell.index] = 0;
+      valid_at_sec_buffer[cell.index] = kMissingTime;
+    }
+    active_surfaces_.clear();
   }
 
   void clearShiftedCells(
@@ -251,6 +267,7 @@ public:
     valid_buffer[index] = 1;
     valid_at_sec_buffer[index] = valid_at;
     surface_z_buffer[index] = static_cast<float>(surface_z);
+    active_surfaces_.push_back({id.x(), id.y(), index});
   }
 
   void update(
@@ -330,14 +347,11 @@ public:
     if (!indexInBounds(geometry, seed))
       return;
 
-    std::fill(valid_buffer.begin(), valid_buffer.end(), 0);
-    std::fill(valid_at_sec_buffer.begin(),
-              valid_at_sec_buffer.end(),
-              kMissingTime);
+    clearActiveSurfaces();
     markValid(seed, ground_z, now_sec);
 
-    std::queue<Eigen::Vector2i> queue;
-    queue.push(seed);
+    bfs_queue_.clear();
+    bfs_queue_.push_back(seed);
     const int bridge_cells = std::max(
         1,
         static_cast<int>(
@@ -380,7 +394,7 @@ public:
             observed_at);
       }
       markValid(neighbor, candidate_height, observed_at);
-      queue.push(neighbor);
+      bfs_queue_.push_back(neighbor);
     };
 
     if (terrain_robot_seed_radius_ > 0.0)
@@ -427,10 +441,9 @@ public:
       }
     }
 
-    while (!queue.empty())
+    for (std::size_t head = 0; head < bfs_queue_.size(); ++head)
     {
-      const Eigen::Vector2i current = queue.front();
-      queue.pop();
+      const Eigen::Vector2i current = bfs_queue_[head];
       const double current_height =
           surface_z_buffer[terrainIndex(current.x(), current.y())];
       for (int dx = -bridge_cells; dx <= bridge_cells; ++dx)
@@ -515,25 +528,29 @@ public:
            clearance_z + kTerrainEpsilon;
   }
 
-  void appendActiveSurfacePoints(
-      pcl::PointCloud<pcl::PointXYZ> &cloud,
+  void forEachActiveSurface(
       const TerrainMapGeometry &geometry,
-      double now_sec) const
+      double now_sec,
+      const std::function<void(int, int, double)> &visitor) const
   {
-    for (int x = geometry.min_idx.x(); x <= geometry.max_idx.x(); ++x)
-      for (int y = geometry.min_idx.y(); y <= geometry.max_idx.y(); ++y)
-      {
-        const int index = terrainIndex(x, y);
-        double surface_z = 0.0;
-        if (!activeSurface(index, now_sec, surface_z))
-          continue;
-        cloud.push_back(
-            pcl::PointXYZ(
-                static_cast<float>((x + 0.5) * resolution_),
-                static_cast<float>((y + 0.5) * resolution_),
-                static_cast<float>(surface_z)));
-      }
+    for (const auto &cell : active_surfaces_)
+    {
+      const Eigen::Vector2i id(cell.x, cell.y);
+      if (!indexInBounds(geometry, id))
+        continue;
+      double surface_z = 0.0;
+      if (!activeSurface(cell.index, now_sec, surface_z))
+        continue;
+      visitor(cell.x, cell.y, surface_z);
+    }
   }
+
+  struct ActiveSurface
+  {
+    int x;
+    int y;
+    int index;
+  };
 
   int width_x_{0};
   int width_y_{0};
@@ -556,6 +573,8 @@ public:
   std::vector<float> scan_surface_z_buffer;
   std::vector<float> scan_min_surface_z_buffer;
   std::vector<int> touched_indices_;
+  std::vector<ActiveSurface> active_surfaces_;
+  std::vector<Eigen::Vector2i> bfs_queue_;
 };
 
 TerrainSupport::TerrainSupport() : impl_(std::make_unique<Impl>()) {}
@@ -643,10 +662,10 @@ double TerrainSupport::stepTolerance() const
   return impl_->terrain_step_tolerance_;
 }
 
-void TerrainSupport::appendActiveSurfacePoints(
-    pcl::PointCloud<pcl::PointXYZ> &cloud,
+void TerrainSupport::forEachActiveSurface(
     const TerrainMapGeometry &geometry,
-    double now_sec) const
+    double now_sec,
+    const std::function<void(int, int, double)> &visitor) const
 {
-  impl_->appendActiveSurfacePoints(cloud, geometry, now_sec);
+  impl_->forEachActiveSurface(geometry, now_sec, visitor);
 }
