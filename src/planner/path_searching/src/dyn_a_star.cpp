@@ -8,10 +8,19 @@ using namespace Eigen;
 
 AStar::~AStar()
 {
+    if (!GridNodeMap_)
+        return;
     for (int i = 0; i < POOL_SIZE_(0); i++)
+    {
         for (int j = 0; j < POOL_SIZE_(1); j++)
+        {
             for (int k = 0; k < POOL_SIZE_(2); k++)
                 delete GridNodeMap_[i][j][k];
+            delete[] GridNodeMap_[i][j];
+        }
+        delete[] GridNodeMap_[i];
+    }
+    delete[] GridNodeMap_;
 }
 
 void AStar::initGridMap(GridMap::Ptr occ_map, const Eigen::Vector3i pool_size)
@@ -63,26 +72,12 @@ double AStar::getDiagHeu(GridNodePtr node1, GridNodePtr node2)
     return h;
 }
 
-double AStar::getManhHeu(GridNodePtr node1, GridNodePtr node2)
-{
-    double dx = abs(node1->index(0) - node2->index(0));
-    double dy = abs(node1->index(1) - node2->index(1));
-    double dz = abs(node1->index(2) - node2->index(2));
-
-    return dx + dy + dz;
-}
-
-double AStar::getEuclHeu(GridNodePtr node1, GridNodePtr node2)
-{
-    return (node2->index - node1->index).norm();
-}
-
 vector<GridNodePtr> AStar::retrievePath(GridNodePtr current)
 {
     vector<GridNodePtr> path;
     path.push_back(current);
 
-    while (current->cameFrom != NULL)
+    while (current->cameFrom != nullptr)
     {
         current = current->cameFrom;
         path.push_back(current);
@@ -91,53 +86,44 @@ vector<GridNodePtr> AStar::retrievePath(GridNodePtr current)
     return path;
 }
 
-bool AStar::ConvertToIndexAndAdjustStartEndPoints(Vector3d start_pt, Vector3d end_pt, Vector3i &start_idx, Vector3i &end_idx)
+bool AStar::adjustStartEndPoints(Vector3d &start_pt, Vector3d &end_pt)
 {
-    if (!Coord2Index(start_pt, start_idx) || !Coord2Index(end_pt, end_idx))
-        return false;
-
+    const auto resolveTerrain = [&](Eigen::Vector3d &point) {
+        double terrain_body_z = 0.0;
+        if (grid_map_->getTerrainBodyZ(point.head<2>(), terrain_body_z))
+            point(2) = terrain_body_z;
+    };
+    resolveTerrain(start_pt);
+    resolveTerrain(end_pt);
     Eigen::Vector3d start_to_end = end_pt - start_pt;
     if (start_to_end.norm() < 1e-6)
         return false;
     const double path_yaw = std::atan2(start_to_end(1), start_to_end(0));
     start_to_end.normalize();
 
-    int occ = checkOccupancy(Index2Coord(start_idx), path_yaw);
-    if (occ)
-    {
-        //ROS_WARN("Start point is insdide an obstacle.");
-        do
+    const auto adjustEndpoint =
+        [&](Eigen::Vector3d &point, const double direction, const char *name) {
+        int occ = checkOccupancy(point, path_yaw);
+        while (occ != 0)
         {
-            start_pt -= start_to_end * step_size_;
-            if (!Coord2Index(start_pt, start_idx))
-                return false;
-
-            occ = checkOccupancy(Index2Coord(start_idx), path_yaw);
+            point += direction * start_to_end * step_size_;
+            resolveTerrain(point);
+            occ = checkOccupancy(point, path_yaw);
             if (occ == -1)
             {
-                RCLCPP_WARN(rclcpp::get_logger("path_searching"), "[Astar] Start point outside the map region.");
+                RCLCPP_WARN(
+                    rclcpp::get_logger("path_searching"),
+                    "[Astar] %s point outside the map region.", name);
                 return false;
             }
-        } while (occ);
-    }
+        }
+        return true;
+    };
 
-    occ = checkOccupancy(Index2Coord(end_idx), path_yaw);
-    if (occ)
+    if (!adjustEndpoint(start_pt, -1.0, "Start") ||
+        !adjustEndpoint(end_pt, 1.0, "End"))
     {
-        //ROS_WARN("End point is insdide an obstacle.");
-        do
-        {
-            end_pt += start_to_end * step_size_;
-            if (!Coord2Index(end_pt, end_idx))
-                return false;
-
-            occ = checkOccupancy(Index2Coord(end_idx), path_yaw);
-            if (occ == -1)
-            {
-                RCLCPP_WARN(rclcpp::get_logger("path_searching"), "[Astar] End point outside the map region.");
-                return false;
-            }
-        } while (occ);
+        return false;
     }
 
     return true;
@@ -150,15 +136,20 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
 
     step_size_ = step_size;
     inv_step_size_ = 1 / step_size;
-    center_ = (start_pt + end_pt) / 2;
+    const double max_step_height =
+        grid_map_->getMaxStepHeight() +
+        grid_map_->getTerrainStepTolerance();
 
     Vector3i start_idx, end_idx;
-    if (!ConvertToIndexAndAdjustStartEndPoints(start_pt, end_pt, start_idx, end_idx))
+    if (!adjustStartEndPoints(start_pt, end_pt))
     {
         RCLCPP_ERROR(rclcpp::get_logger("path_searching"),
                      "Unable to handle the initial or end point, force return!");
         return ASTAR_RET::INIT_ERR;
     }
+    center_ = (start_pt + end_pt) / 2;
+    if (!Coord2Index(start_pt, start_idx) || !Coord2Index(end_pt, end_idx))
+        return ASTAR_RET::INIT_ERR;
 
     const Eigen::Vector3d search_start = Index2Coord(start_idx);
     const Eigen::Vector3d search_end = Index2Coord(end_idx);
@@ -175,12 +166,12 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
         double ratio = (sample_xy - search_start_xy).dot(search_xy_delta) / search_xy_len2;
         ratio = std::max(0.0, std::min(1.0, ratio));
 
-        const double z = search_start(2) + ratio * (search_end(2) - search_start(2));
+        double z = search_start(2) + ratio * (search_end(2) - search_start(2));
+        double terrain_body_height = 0.0;
+        if (grid_map_->getTerrainBodyZ(sample_xy, terrain_body_height))
+            z = terrain_body_height;
         return static_cast<int>((z - center_(2)) * inv_step_size_ + 0.5) + CENTER_IDX_(2);
     };
-
-    // if ( start_pt(0) > -1 && start_pt(0) < 0 )
-    //     cout << "start_pt=" << start_pt.transpose() << " end_pt=" << end_pt.transpose() << endl;
 
     GridNodePtr startPtr = GridNodeMap_[start_idx(0)][start_idx(1)][start_idx(2)];
     GridNodePtr endPtr = GridNodeMap_[end_idx(0)][end_idx(1)][end_idx(2)];
@@ -188,8 +179,8 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
     std::priority_queue<GridNodePtr, std::vector<GridNodePtr>, NodeComparator> empty;
     openSet_.swap(empty);
 
-    GridNodePtr neighborPtr = NULL;
-    GridNodePtr current = NULL;
+    GridNodePtr neighborPtr = nullptr;
+    GridNodePtr current = nullptr;
 
     endPtr->index = end_idx;
 
@@ -198,7 +189,7 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
     startPtr->gScore = 0;
     startPtr->fScore = getHeu(startPtr, endPtr);
     startPtr->state = GridNode::OPENSET; //put start node in open set
-    startPtr->cameFrom = NULL;
+    startPtr->cameFrom = nullptr;
     openSet_.push(startPtr); //put start in open set
 
     double tentative_gScore;
@@ -210,15 +201,8 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
         current = openSet_.top();
         openSet_.pop();
 
-        // if ( num_iter < 10000 )
-        //     cout << "current=" << current->index.transpose() << endl;
-
         if (current->index(0) == endPtr->index(0) && current->index(1) == endPtr->index(1) && current->index(2) == endPtr->index(2))
         {
-            // ros::Time time_2 = ros::Time::now();
-            // printf("\033[34mA star iter:%d, time:%.3f\033[0m\n",num_iter, (time_2 - time_1).toSec()*1000);
-            // if((time_2 - time_1).toSec() > 0.1)
-            //     ROS_WARN("Time consume in A star path finding is %f", (time_2 - time_1).toSec() );
             gridPath_ = retrievePath(current);
             return ASTAR_RET::SUCCESS;
         }
@@ -236,6 +220,12 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                 neighborIdx(2) = interpolateZIndexOnSearchPlane(neighborIdx(0), neighborIdx(1));
 
                 if (neighborIdx(0) < 1 || neighborIdx(0) >= POOL_SIZE_(0) - 1 || neighborIdx(1) < 1 || neighborIdx(1) >= POOL_SIZE_(1) - 1 || neighborIdx(2) < 1 || neighborIdx(2) >= POOL_SIZE_(2) - 1)
+                {
+                    continue;
+                }
+                const double dz_physical =
+                    std::abs(neighborIdx(2) - current->index(2)) * step_size_;
+                if (dz_physical > max_step_height)
                 {
                     continue;
                 }

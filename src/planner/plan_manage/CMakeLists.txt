@@ -138,6 +138,11 @@ if(BUILD_TESTING)
     target_include_directories(test_motion_limits PRIVATE include)
     target_link_libraries(test_motion_limits Eigen3::Eigen)
   endif()
+  ament_add_gtest(
+    test_terrain_trajectory test/test_terrain_trajectory.cpp)
+  if(TARGET test_terrain_trajectory)
+    target_include_directories(test_terrain_trajectory PRIVATE include)
+  endif()
   ament_add_pytest_test(test_vlm_common test/test_vlm_common.py)
   ament_add_pytest_test(
     test_vlm_topdown_projection

@@ -1,6 +1,7 @@
 #include "plan_env/grid_map.h"
+#include "terrain_support.hpp"
+
 #include <cmath>
-#include <limits>
 #include <string>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 
@@ -33,11 +34,99 @@ void load_parameter(rclcpp::Node *node, const std::string &name, T &value, const
     node->declare_parameter<T>(name, default_value);
   node->get_parameter(name, value);
 }
+
+TerrainMapGeometry makeTerrainGeometry(
+    const MappingParameters &params)
+{
+  TerrainMapGeometry geometry;
+  geometry.min_idx = params.map_bound_min_idx_;
+  geometry.max_idx = params.map_bound_max_idx_;
+  return geometry;
+}
+
+bool visibleVoxelBounds(
+    const MappingParameters &params,
+    const MappingData &data,
+    double min_visible_z,
+    Eigen::Vector3i &min_idx,
+    Eigen::Vector3i &max_idx)
+{
+  min_idx = data.local_bound_min_.cwiseMax(params.map_bound_min_idx_);
+  max_idx = data.local_bound_max_.cwiseMin(params.map_bound_max_idx_);
+  // Clip by voxel centers relative to the current foot-support height.
+  min_idx(2) = std::max(
+      min_idx(2),
+      static_cast<int>(
+          std::ceil(min_visible_z * params.resolution_inv_ - 0.5)));
+  if (data.has_ray_pose_)
+  {
+    const double visible_z = data.ray_pos_(2) + params.vis_height_;
+    max_idx(2) = std::min(
+        max_idx(2),
+        static_cast<int>(
+            std::floor(visible_z * params.resolution_inv_ - 0.5)));
+  }
+  return min_idx(0) <= max_idx(0) && min_idx(1) <= max_idx(1) &&
+         min_idx(2) <= max_idx(2);
+}
+
+template <typename Visitor>
+void visitVisibleVoxels(
+    const MappingParameters &params,
+    const MappingData &data,
+    double min_visible_z,
+    Visitor &&visitor)
+{
+  Eigen::Vector3i min_idx, max_idx;
+  if (!visibleVoxelBounds(params, data, min_visible_z, min_idx, max_idx))
+    return;
+
+  const auto localIndex = [](int id, int size) {
+    int local = id % size;
+    return local < 0 ? local + size : local;
+  };
+  const int z_size = params.map_voxel_num_(2);
+  const int stride_y = z_size;
+  const int stride_x = params.map_voxel_num_(1) * stride_y;
+  for (int x = min_idx(0); x <= max_idx(0); ++x)
+  {
+    const int local_x = localIndex(x, params.map_voxel_num_(0));
+    for (int y = min_idx(1); y <= max_idx(1); ++y)
+    {
+      const int local_y = localIndex(y, params.map_voxel_num_(1));
+      int local_z = localIndex(min_idx(2), z_size);
+      const int base_address = local_x * stride_x + local_y * stride_y;
+      for (int z = min_idx(2); z <= max_idx(2); ++z)
+      {
+        const int address = base_address + local_z;
+        if (++local_z == z_size)
+          local_z = 0;
+        visitor(x, y, z, address);
+      }
+    }
+  }
+}
+
+float relativeHeightIntensity(
+    double world_z, double body_z, double body_height)
+{
+  // Foxy's RViz rainbow maps 0.4 to green; its 0.5 midpoint is cyan.
+  constexpr double kSupportIntensity = 0.4;
+  const double relative_to_support =
+      world_z - (body_z - body_height);
+  return static_cast<float>(
+      std::clamp(kSupportIntensity + relative_to_support, 0.0, 1.0));
+}
 }  // namespace
+
+GridMap::GridMap() = default;
+GridMap::~GridMap() = default;
 
 void GridMap::initMap(rclcpp::Node *node)
 {
   node_ = node;
+  terrain_ = std::make_unique<TerrainSupport>();
+  terrain_->loadParameters(node_);
 
   /* get parameter */
   double x_size, y_size, z_size;
@@ -147,8 +236,12 @@ void GridMap::initMap(rclcpp::Node *node)
   int buffer_size = mp_.map_voxel_num_(0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2);
 
   md_.occupancy_buffer_ = vector<double>(buffer_size, mp_.clamp_min_log_ - mp_.unknown_flag_);
+  md_.collision_occupancy_buffer_ = vector<char>(buffer_size, 0);
   md_.occupancy_buffer_inflate_ = vector<char>(buffer_size, 0);
   md_.occupancy_buffer_inflate_cnt_ = vector<int>(buffer_size, 0);
+  md_.collision_occupancy_buffer_inflate_ = vector<char>(buffer_size, 0);
+  md_.collision_occupancy_buffer_inflate_cnt_ = vector<int>(buffer_size, 0);
+  terrain_->configure(mp_.map_voxel_num_.head<2>(), mp_.resolution_);
   rebuildInflationOffsets();
 
   md_.count_hit_and_miss_ = vector<short>(buffer_size, 0);
@@ -193,7 +286,9 @@ void GridMap::initMap(rclcpp::Node *node)
 
   occ_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
                                         std::bind(&GridMap::updateOccupancyCallback, this));
-  vis_timer_ = node_->create_wall_timer(std::chrono::milliseconds(50),
+  // Planner queries use the collision buffers directly. Rebuilding two full
+  // visualization clouds at 20 Hz can monopolize the executor.
+  vis_timer_ = node_->create_wall_timer(std::chrono::milliseconds(200),
                                         std::bind(&GridMap::visCallback, this));
   const int decay_period_ms =
       std::max(50, static_cast<int>(std::round(mp_.obstacle_decay_check_period_ * 1000.0)));
@@ -204,7 +299,6 @@ void GridMap::initMap(rclcpp::Node *node)
   map_inf_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/occupancy_inflate", rclcpp::SensorDataQoS());
   sliding_map_bbox_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>("grid_map/sliding_map_bbox", 10);
 
-  unknown_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/unknown", rclcpp::SensorDataQoS());
   depth_cloud_pub_ = node_->create_publisher<sensor_msgs::msg::PointCloud2>("grid_map/depth_cloud", rclcpp::SensorDataQoS());
   extrinsic_pose_pub_ = node_->create_publisher<nav_msgs::msg::Odometry>("grid_map/sensor_pose_extrinsic", 10);
 
@@ -272,11 +366,105 @@ int GridMap::getRawFootprintOccupancy(Eigen::Vector3d pos, double yaw)
     {
       const Eigen::Vector3i occupied_id = id + local_offset;
       if (isInMap(occupied_id) &&
-          md_.occupancy_buffer_[toAddress(occupied_id)] > mp_.min_occupancy_log_)
+          md_.collision_occupancy_buffer_[toAddress(occupied_id)] != 0)
         return 1;
     }
   }
   return 0;
+}
+
+bool GridMap::getTerrainSurfaceZ(
+    const Eigen::Vector2d &xy, double &surface_z) const
+{
+  if (!terrain_)
+    return false;
+  const double now_sec = node_ ? node_->now().seconds() : 0.0;
+  return terrain_->getSurfaceZ(
+      xy, makeTerrainGeometry(mp_), now_sec, surface_z);
+}
+
+bool GridMap::getTerrainBodyZ(
+    const Eigen::Vector2d &xy, double &body_z) const
+{
+  double surface_z = 0.0;
+  if (!getTerrainSurfaceZ(xy, surface_z))
+    return false;
+  body_z = terrain_->bodyZ(surface_z);
+  return std::isfinite(body_z);
+}
+
+bool GridMap::getObservedTerrainBodyZ(
+    const Eigen::Vector2d &xy, double &body_z) const
+{
+  if (!terrain_)
+    return false;
+  double surface_z = 0.0;
+  const double now_sec = node_ ? node_->now().seconds() : 0.0;
+  if (!terrain_->getObservedSurfaceZ(
+          xy, md_.sliding_map_frame_pos_.z(), makeTerrainGeometry(mp_),
+          now_sec, surface_z))
+    return false;
+  body_z = terrain_->bodyZ(surface_z);
+  return std::isfinite(body_z);
+}
+
+double GridMap::getMaxStepHeight() const
+{
+  return terrain_ ? terrain_->maxStepHeight() : 0.0;
+}
+
+double GridMap::getTerrainStepTolerance() const
+{
+  return terrain_ ? terrain_->stepTolerance() : 0.0;
+}
+
+void GridMap::updateTerrainSupport(const pcl::PointCloud<pcl::PointXYZ>& cloud,
+                                   const Eigen::Matrix3d& sensor_r,
+                                   const Eigen::Vector3d& ray_pos)
+{
+  if (!terrain_)
+    return;
+  const double now_sec = node_->now().seconds();
+  const TerrainMapGeometry geometry = makeTerrainGeometry(mp_);
+  terrain_->update(
+      cloud,
+      sensor_r,
+      ray_pos,
+      mp_.cloud_is_world_,
+      md_.sliding_map_frame_pos_,
+      geometry,
+      now_sec);
+  clearTerrainCollision();
+}
+
+void GridMap::clearTerrainCollision()
+{
+  if (!terrain_ || mp_.map_voxel_num_(2) <= 0)
+    return;
+
+  pcl::PointCloud<pcl::PointXYZ> surface_points;
+  terrain_->appendActiveSurfacePoints(
+      surface_points, makeTerrainGeometry(mp_), node_->now().seconds());
+  for (const auto &point : surface_points.points)
+  {
+    Eigen::Vector3i column;
+    const double clear_z =
+        point.z + terrain_->maxStepHeight() + terrain_->stepTolerance();
+    posToIndex(Eigen::Vector3d(point.x, point.y, clear_z), column);
+    const int z_max =
+        std::min(column.z(), mp_.map_bound_max_idx_.z());
+    for (int z = mp_.map_bound_min_idx_.z(); z <= z_max; ++z)
+    {
+      const Eigen::Vector3i id(column.x(), column.y(), z);
+      if (!isInMap(id))
+        continue;
+      const int addr = toAddress(id);
+      if (md_.collision_occupancy_buffer_[addr] == 0)
+        continue;
+      updateCollisionInflation(id, -1);
+      md_.collision_occupancy_buffer_[addr] = 0;
+    }
+  }
 }
 
 int GridMap::getInflateOccupancy(Eigen::Vector3d pos, double yaw)
@@ -295,19 +483,24 @@ int GridMap::getCylinderOccupancy(const Eigen::Vector3d& pos)
     return -1;
   Eigen::Vector3i id;
   posToIndex(pos, id);
-  const int inflated = md_.occupancy_buffer_inflate_[toAddress(id)];
+  const int inflated = md_.collision_occupancy_buffer_inflate_[toAddress(id)];
   return inflated;
 }
 
 void GridMap::resetAllMapData()
 {
   std::fill(md_.occupancy_buffer_.begin(), md_.occupancy_buffer_.end(), mp_.clamp_min_log_ - mp_.unknown_flag_);
+  std::fill(md_.collision_occupancy_buffer_.begin(), md_.collision_occupancy_buffer_.end(), 0);
   std::fill(md_.occupancy_buffer_inflate_.begin(), md_.occupancy_buffer_inflate_.end(), 0);
   std::fill(md_.occupancy_buffer_inflate_cnt_.begin(), md_.occupancy_buffer_inflate_cnt_.end(), 0);
+  std::fill(md_.collision_occupancy_buffer_inflate_.begin(), md_.collision_occupancy_buffer_inflate_.end(), 0);
+  std::fill(md_.collision_occupancy_buffer_inflate_cnt_.begin(), md_.collision_occupancy_buffer_inflate_cnt_.end(), 0);
   std::fill(md_.count_hit_and_miss_.begin(), md_.count_hit_and_miss_.end(), 0);
   std::fill(md_.count_hit_.begin(), md_.count_hit_.end(), 0);
   std::fill(md_.flag_rayend_.begin(), md_.flag_rayend_.end(), -1);
   std::fill(md_.flag_traverse_.begin(), md_.flag_traverse_.end(), -1);
+  if (terrain_)
+    terrain_->reset();
   last_hit_time_global_.clear();
   std::queue<Eigen::Vector3i> empty;
   std::swap(md_.cache_voxel_, empty);
@@ -360,18 +553,36 @@ void GridMap::updateInflation(const Eigen::Vector3i& id, int delta, const std::v
                        md_.occupancy_buffer_inflate_, ignore_mask);
 }
 
+void GridMap::updateCollisionInflation(const Eigen::Vector3i& id, int delta, const std::vector<char>* ignore_mask)
+{
+  updateInflationLayer(id, delta, md_.inflate_offsets_, md_.collision_occupancy_buffer_inflate_cnt_,
+                       md_.collision_occupancy_buffer_inflate_, ignore_mask);
+}
+
 void GridMap::applyOccupancyUpdate(const Eigen::Vector3i& id, double new_log_odds)
 {
   if (!isInMap(id))
     return;
 
   const int addr = toAddress(id);
-  const bool was_occ = md_.occupancy_buffer_[addr] > mp_.min_occupancy_log_;
-  const bool now_occ = new_log_odds > mp_.min_occupancy_log_;
-
+  const bool raw_was_occ = md_.occupancy_buffer_[addr] > mp_.min_occupancy_log_;
+  const bool raw_now_occ = new_log_odds > mp_.min_occupancy_log_;
   md_.occupancy_buffer_[addr] = new_log_odds;
-  if (was_occ != now_occ)
-    updateInflation(id, now_occ ? 1 : -1);
+  if (raw_was_occ != raw_now_occ)
+    updateInflation(id, raw_now_occ ? 1 : -1);
+
+  const bool walkable =
+      terrain_ &&
+      terrain_->isWalkableVoxel(
+          id,
+          makeTerrainGeometry(mp_),
+          node_->now().seconds());
+  const bool collision_now = raw_now_occ && !walkable;
+  if (md_.collision_occupancy_buffer_[addr] != static_cast<char>(collision_now))
+  {
+    updateCollisionInflation(id, collision_now ? 1 : -1);
+    md_.collision_occupancy_buffer_[addr] = collision_now ? 1 : 0;
+  }
 }
 
 void GridMap::resetCellByAddress(int addr)
@@ -380,8 +591,11 @@ void GridMap::resetCellByAddress(int addr)
   hashIdToGlobalIndex(addr, id_g);
   if (md_.occupancy_buffer_[addr] > mp_.min_occupancy_log_)
     updateInflation(id_g, -1);
+  if (md_.collision_occupancy_buffer_[addr] != 0)
+    updateCollisionInflation(id_g, -1);
 
   md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
+  md_.collision_occupancy_buffer_[addr] = 0;
   md_.count_hit_[addr] = 0;
   md_.count_hit_and_miss_[addr] = 0;
   md_.flag_rayend_[addr] = -1;
@@ -394,6 +608,8 @@ void GridMap::resetCellByAddressForSliding(int addr, const std::vector<char>& cl
   hashIdToGlobalIndex(addr, id_g);
   if (md_.occupancy_buffer_[addr] > mp_.min_occupancy_log_)
     updateInflation(id_g, -1, &clear_mask);
+  if (md_.collision_occupancy_buffer_[addr] != 0)
+    updateCollisionInflation(id_g, -1, &clear_mask);
 }
 
 void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
@@ -406,7 +622,6 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
   const Eigen::Vector3i shift_num = new_origin_idx - mp_.map_origin_idx_;
   if (shift_num.cwiseAbs().maxCoeff() < mp_.map_sliding_thresh_vox_)
     return;
-
   if ((shift_num.cwiseAbs().array() >= mp_.map_voxel_num_.array()).any())
   {
     resetAllMapData();
@@ -416,6 +631,8 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
     md_.local_bound_max_ = mp_.map_bound_max_idx_;
     return;
   }
+  if (terrain_)
+    terrain_->clearShiftedCells(shift_num, makeTerrainGeometry(mp_));
 
   const int buffer_size = mp_.map_voxel_num_(0) * mp_.map_voxel_num_(1) * mp_.map_voxel_num_(2);
   std::vector<char> clear_mask(buffer_size, 0);
@@ -481,8 +698,11 @@ void GridMap::updateSlidingMap(const Eigen::Vector3d& center)
   for (int addr : clear_addrs)
   {
     md_.occupancy_buffer_[addr] = mp_.clamp_min_log_ - mp_.unknown_flag_;
+    md_.collision_occupancy_buffer_[addr] = 0;
     md_.occupancy_buffer_inflate_cnt_[addr] = 0;
     md_.occupancy_buffer_inflate_[addr] = 0;
+    md_.collision_occupancy_buffer_inflate_cnt_[addr] = 0;
+    md_.collision_occupancy_buffer_inflate_[addr] = 0;
     md_.count_hit_[addr] = 0;
     md_.count_hit_and_miss_[addr] = 0;
     md_.flag_rayend_[addr] = -1;
@@ -717,7 +937,6 @@ void GridMap::raycastProcess()
   posToIndex(Eigen::Vector3d(min_x, min_y, min_z), md_.local_bound_min_);
   boundIndex(md_.local_bound_min_);
   boundIndex(md_.local_bound_max_);
-
   // update occupancy cached in queue
   Eigen::Vector3d local_range_min = md_.ray_pos_ - mp_.local_update_range_;
   Eigen::Vector3d local_range_max = md_.ray_pos_ + mp_.local_update_range_;
@@ -748,6 +967,9 @@ void GridMap::raycastProcess()
 
     if (log_odds_update >= 0 && md_.occupancy_buffer_[idx_ctns] >= mp_.clamp_max_log_)
     {
+      // Re-apply a saturated hit so a voxel newly classified as walkable
+      // terrain can still be removed from the collision copy.
+      applyOccupancyUpdate(idx, mp_.clamp_max_log_);
       continue;
     }
     else if (log_odds_update <= 0 && md_.occupancy_buffer_[idx_ctns] <= mp_.clamp_min_log_)
@@ -972,6 +1194,7 @@ void GridMap::cloudCallback(sensor_msgs::msg::PointCloud2::ConstSharedPtr img)
     return;
 
   updateSlidingMap(ray_pos);
+  updateTerrainSupport(latest_cloud, sensor_r, ray_pos);
 
   md_.proj_points_cnt = 0;
 
@@ -1019,28 +1242,25 @@ void GridMap::publishMap()
   if (map_pub_->get_subscription_count() == 0)
     return;
 
-  pcl::PointXYZ pt;
-  pcl::PointCloud<pcl::PointXYZ> cloud;
+  pcl::PointCloud<pcl::PointXYZI> cloud;
+  cloud.points.reserve(4096);
+  const double body_z = md_.sliding_map_frame_pos_.z();
+  const double body_height = terrain_ ? terrain_->bodyZ(0.0) : 0.0;
+  const double min_visible_z = body_z - body_height - mp_.vis_height_;
 
-  Eigen::Vector3i min_cut = mp_.map_bound_min_idx_;
-  Eigen::Vector3i max_cut = mp_.map_bound_max_idx_;
-
-  for (int x = min_cut(0); x <= max_cut(0); ++x)
-    for (int y = min_cut(1); y <= max_cut(1); ++y)
-      for (int z = min_cut(2); z <= max_cut(2); ++z)
-      {
-        if (md_.occupancy_buffer_[toAddress(x, y, z)] < mp_.min_occupancy_log_)
-          continue;
-
-        Eigen::Vector3d pos;
-        indexToPos(Eigen::Vector3i(x, y, z), pos);
-        if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
-          continue;
-        pt.x = pos(0);
-        pt.y = pos(1);
-        pt.z = pos(2);
-        cloud.push_back(pt);
-      }
+  visitVisibleVoxels(
+      mp_, md_, min_visible_z, [&](int x, int y, int z, int address) {
+        if (md_.occupancy_buffer_[address] < mp_.min_occupancy_log_)
+          return;
+        const double world_z = (z + 0.5) * mp_.resolution_;
+        pcl::PointXYZI point;
+        point.x = (x + 0.5) * mp_.resolution_;
+        point.y = (y + 0.5) * mp_.resolution_;
+        point.z = world_z;
+        point.intensity = relativeHeightIntensity(
+            world_z, body_z, body_height);
+        cloud.push_back(point);
+      });
 
   cloud.width = cloud.points.size();
   cloud.height = 1;
@@ -1053,36 +1273,33 @@ void GridMap::publishMap()
   map_pub_->publish(cloud_msg);
 }
 
-void GridMap::publishMapInflate(bool)
+void GridMap::publishMapInflate()
 {
 
   if (map_inf_pub_->get_subscription_count() == 0)
     return;
 
-  pcl::PointXYZ pt;
-  pcl::PointCloud<pcl::PointXYZ> cloud;
+  pcl::PointCloud<pcl::PointXYZI> cloud;
+  cloud.points.reserve(4096);
+  const double body_z = md_.sliding_map_frame_pos_.z();
+  const double body_height = terrain_ ? terrain_->bodyZ(0.0) : 0.0;
+  const double min_visible_z = body_z - body_height - mp_.vis_height_;
 
-  Eigen::Vector3i min_cut = mp_.map_bound_min_idx_;
-  Eigen::Vector3i max_cut = mp_.map_bound_max_idx_;
-
-  const std::vector<char> &inflate_buffer = md_.occupancy_buffer_inflate_;
-  for (int x = min_cut(0); x <= max_cut(0); ++x)
-    for (int y = min_cut(1); y <= max_cut(1); ++y)
-      for (int z = min_cut(2); z <= max_cut(2); ++z)
-      {
-        if (inflate_buffer[toAddress(x, y, z)] == 0)
-          continue;
-
-        Eigen::Vector3d pos;
-        indexToPos(Eigen::Vector3i(x, y, z), pos);
-        if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
-          continue;
-
-        pt.x = pos(0);
-        pt.y = pos(1);
-        pt.z = pos(2);
-        cloud.push_back(pt);
-      }
+  const std::vector<char> &inflate_buffer =
+      md_.occupancy_buffer_inflate_;
+  visitVisibleVoxels(
+      mp_, md_, min_visible_z, [&](int x, int y, int z, int address) {
+        if (inflate_buffer[address] == 0)
+          return;
+        const double world_z = (z + 0.5) * mp_.resolution_;
+        pcl::PointXYZI point;
+        point.x = (x + 0.5) * mp_.resolution_;
+        point.y = (y + 0.5) * mp_.resolution_;
+        point.z = world_z;
+        point.intensity = relativeHeightIntensity(
+            world_z, body_z, body_height);
+        cloud.push_back(point);
+      });
 
   cloud.width = cloud.points.size();
   cloud.height = 1;
@@ -1164,47 +1381,6 @@ void GridMap::publishSlidingMapBBox()
   }
 
   sliding_map_bbox_pub_->publish(marker);
-}
-
-void GridMap::publishUnknown()
-{
-  pcl::PointXYZ pt;
-  pcl::PointCloud<pcl::PointXYZ> cloud;
-
-  Eigen::Vector3i min_cut = md_.local_bound_min_;
-  Eigen::Vector3i max_cut = md_.local_bound_max_;
-
-  boundIndex(max_cut);
-  boundIndex(min_cut);
-
-  for (int x = min_cut(0); x <= max_cut(0); ++x)
-    for (int y = min_cut(1); y <= max_cut(1); ++y)
-      for (int z = min_cut(2); z <= max_cut(2); ++z)
-      {
-
-        if (md_.occupancy_buffer_[toAddress(x, y, z)] < mp_.clamp_min_log_ - 1e-3)
-        {
-          Eigen::Vector3d pos;
-          indexToPos(Eigen::Vector3i(x, y, z), pos);
-          if (md_.has_ray_pose_ && pos(2) > md_.ray_pos_(2) + mp_.vis_height_)
-            continue;
-
-          pt.x = pos(0);
-          pt.y = pos(1);
-          pt.z = pos(2);
-          cloud.push_back(pt);
-        }
-      }
-
-  cloud.width = cloud.points.size();
-  cloud.height = 1;
-  cloud.is_dense = true;
-  cloud.header.frame_id = mp_.frame_id_;
-
-  sensor_msgs::msg::PointCloud2 cloud_msg;
-  pcl::toROSMsg(cloud, cloud_msg);
-  cloud_msg.header.stamp = node_->now();
-  unknown_pub_->publish(cloud_msg);
 }
 
 bool GridMap::odomValid() { return md_.has_ray_pose_; }

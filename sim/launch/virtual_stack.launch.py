@@ -35,6 +35,14 @@ def _write_episode_parameters(episode) -> str:
                 "collision_transform": list(episode.world_from_scene),
             },
         },
+        "scan_planner_node": {
+            "ros__parameters": {
+                "fsm.virtual_terrain_scene": str(episode.scene_cache),
+                "fsm.virtual_terrain_transform": list(
+                    episode.world_from_scene
+                ),
+            },
+        },
     }
     with open(path, "w", encoding="utf-8") as output:
         yaml.safe_dump(document, output, sort_keys=True)
@@ -87,10 +95,17 @@ def _launch_setup(context):
         "collision_height": grid["grid_map.body_height"],
         "collision_down": grid["grid_map.obstacles_inflation_z_down"],
         "collision_up": grid["grid_map.obstacles_inflation_z_up"],
+        "collision_step_height": (
+            grid["grid_map.max_step_height"]
+            + grid["grid_map.terrain_step_tolerance"]
+        ),
     }]
+    scan_initial_parameters = []
     if episode_path:
         episode = load_episode_manifest(episode_path)
-        initial_parameters.append(_write_episode_parameters(episode))
+        episode_parameters = _write_episode_parameters(episode)
+        initial_parameters.append(episode_parameters)
+        scan_initial_parameters.append(episode_parameters)
     else:
         root = Path(os.getenv("SCAN_SIM_DATA_ROOT", "/data/AnyaCoder/Astra-runtime"))
         initial_parameters.append({
@@ -142,7 +157,11 @@ def _launch_setup(context):
             executable="scan_planner_node",
             name="scan_planner_node",
             output="screen",
-            parameters=[planner_yaml, runtime_overrides],
+            parameters=[
+                planner_yaml,
+                runtime_overrides,
+                *scan_initial_parameters,
+            ],
             remappings=[
                 ("body_pose", "/LIO/odom_vehicle"),
                 ("sensor_pose", "/LIO/odom_imu"),

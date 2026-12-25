@@ -4,8 +4,10 @@
 #include <Eigen/Eigen>
 #include <algorithm>
 #include <deque>
+#include <geometry_msgs/msg/point_stamped.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <iostream>
+#include <memory>
 #include <nav_msgs/msg/odometry.hpp>
 #include <nav_msgs/msg/path.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
@@ -30,6 +32,7 @@ using std::vector;
 
 namespace scan_planner
 {
+  class Go2Collision;
 
   class SCANReplanFSM
   {
@@ -67,6 +70,7 @@ namespace scan_planner
     double self_inflation_z_up_, self_inflation_z_down_;
     double self_double_cylinder_radius_, self_double_cylinder_offset_, self_double_cylinder_shift_{0.0};
     double body_height_;
+    std::shared_ptr<Go2Collision> virtual_terrain_;
     std::string self_inflation_frame_id_;
 
     /* planning data */
@@ -112,6 +116,7 @@ namespace scan_planner
     rclcpp::Node *node_{nullptr};
     rclcpp::TimerBase::SharedPtr exec_timer_, safety_timer_;
     rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr goal_sub_;
+    rclcpp::Subscription<geometry_msgs::msg::PointStamped>::SharedPtr clicked_point_sub_;
     rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
     rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr lio_health_sub_;
     rclcpp::Subscription<std_msgs::msg::UInt64>::SharedPtr
@@ -149,7 +154,15 @@ namespace scan_planner
     bool mission_has_sample_{false};
     std::string turnBlocked(double angle) const;
     void finishMissionTurn(const std::string &event, const std::string &detail);
-    void acceptNavigationGoal(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg, bool mission);
+    void acceptNavigationGoal(
+      const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg,
+      bool mission, bool surface_hint = false);
+    bool resolveGoalBodyZ(
+      const geometry_msgs::msg::PoseStamped &goal,
+      geometry_msgs::msg::PoseStamped &resolved,
+      bool surface_hint = false) const;
+    void clickedPointCallback(
+      geometry_msgs::msg::PointStamped::ConstSharedPtr msg);
     void navigationCommandCallback(const std_msgs::msg::String::ConstSharedPtr &msg);
     void lioHealthCallback(std_msgs::msg::Bool::ConstSharedPtr msg);
     void lioPoseResetEpochCallback(
@@ -200,12 +213,8 @@ namespace scan_planner
     void recoveryDoneCallback(std_msgs::msg::Bool::ConstSharedPtr msg);
 
   public:
-    SCANReplanFSM(/* args */)
-    {
-    }
-    ~SCANReplanFSM()
-    {
-    }
+    SCANReplanFSM();
+    ~SCANReplanFSM();
 
     void init(rclcpp::Node *node);
 

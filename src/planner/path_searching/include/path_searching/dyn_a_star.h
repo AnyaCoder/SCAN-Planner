@@ -1,13 +1,14 @@
 #ifndef _DYN_A_STAR_H_
 #define _DYN_A_STAR_H_
 
-#include <iostream>
-#include <rclcpp/rclcpp.hpp>
 #include <Eigen/Eigen>
+#include <limits>
+#include <memory>
 #include <plan_env/grid_map.h>
 #include <queue>
+#include <rclcpp/rclcpp.hpp>
+#include <vector>
 
-constexpr double inf = 1 >> 20;
 struct GridNode;
 typedef GridNode *GridNodePtr;
 
@@ -34,14 +35,15 @@ struct GridNode
 	};
 	Eigen::Vector3i index;
 
-	double gScore{inf}, fScore{inf};
-	GridNodePtr cameFrom{NULL};
+	double gScore{std::numeric_limits<double>::infinity()};
+	double fScore{std::numeric_limits<double>::infinity()};
+	GridNodePtr cameFrom{nullptr};
 };
 
 class NodeComparator
 {
 public:
-	bool operator()(GridNodePtr node1, GridNodePtr node2)
+	bool operator()(GridNodePtr node1, GridNodePtr node2) const
 	{
 		return node1->fScore > node2->fScore;
 	}
@@ -52,32 +54,27 @@ class AStar
 private:
 	GridMap::Ptr grid_map_;
 
-	inline void coord2gridIndexFast(const double x, const double y, const double z, int &id_x, int &id_y, int &id_z);
-
 	double getDiagHeu(GridNodePtr node1, GridNodePtr node2);
-	double getManhHeu(GridNodePtr node1, GridNodePtr node2);
-	double getEuclHeu(GridNodePtr node1, GridNodePtr node2);
 	inline double getHeu(GridNodePtr node1, GridNodePtr node2);
 
-	bool ConvertToIndexAndAdjustStartEndPoints(const Eigen::Vector3d start_pt, const Eigen::Vector3d end_pt, Eigen::Vector3i &start_idx, Eigen::Vector3i &end_idx);
+	bool adjustStartEndPoints(Eigen::Vector3d &start_pt, Eigen::Vector3d &end_pt);
 
 	inline Eigen::Vector3d Index2Coord(const Eigen::Vector3i &index) const;
 	inline bool Coord2Index(const Eigen::Vector3d &pt, Eigen::Vector3i &idx) const;
-
-	//bool (*checkOccupancyPtr)( const Eigen::Vector3d &pos );
 
 	inline int checkOccupancy(const Eigen::Vector3d &pos, const double yaw) { return grid_map_->getInflateOccupancy(pos, yaw); }
 
 	std::vector<GridNodePtr> retrievePath(GridNodePtr current);
 
-	double step_size_, inv_step_size_;
-	Eigen::Vector3d center_;
-	Eigen::Vector3i CENTER_IDX_, POOL_SIZE_;
+	double step_size_{1.0}, inv_step_size_{1.0};
+	Eigen::Vector3d center_{Eigen::Vector3d::Zero()};
+	Eigen::Vector3i CENTER_IDX_{Eigen::Vector3i::Zero()};
+	Eigen::Vector3i POOL_SIZE_{Eigen::Vector3i::Zero()};
 	const double tie_breaker_ = 1.0 + 1.0 / 10000;
 
 	std::vector<GridNodePtr> gridPath_;
 
-	GridNodePtr ***GridNodeMap_;
+	GridNodePtr ***GridNodeMap_{nullptr};
 	std::priority_queue<GridNodePtr, std::vector<GridNodePtr>, NodeComparator> openSet_;
 
 	int rounds_{0};
@@ -85,7 +82,7 @@ private:
 public:
 	typedef std::shared_ptr<AStar> Ptr;
 
-	AStar(){};
+	AStar() = default;
 	~AStar();
 
 	void initGridMap(GridMap::Ptr occ_map, const Eigen::Vector3i pool_size);
@@ -103,7 +100,7 @@ inline double AStar::getHeu(GridNodePtr node1, GridNodePtr node2)
 inline Eigen::Vector3d AStar::Index2Coord(const Eigen::Vector3i &index) const
 {
 	return ((index - CENTER_IDX_).cast<double>() * step_size_) + center_;
-};
+}
 
 inline bool AStar::Coord2Index(const Eigen::Vector3d &pt, Eigen::Vector3i &idx) const
 {
@@ -117,6 +114,6 @@ inline bool AStar::Coord2Index(const Eigen::Vector3d &pt, Eigen::Vector3i &idx) 
 	}
 
 	return true;
-};
+}
 
 #endif

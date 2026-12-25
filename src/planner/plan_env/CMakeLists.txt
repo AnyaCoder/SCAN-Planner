@@ -21,7 +21,13 @@ find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
-add_library(plan_env src/grid_map.cpp src/raycast.cpp)
+# Keep the map implementation behind a shared-library ABI boundary. Terrain
+# algorithm and config changes can then ship by rebuilding only plan_env,
+# without recompiling or relinking downstream planners.
+add_library(plan_env SHARED
+  src/grid_map.cpp
+  src/raycast.cpp
+  src/terrain_support.cpp)
 target_include_directories(plan_env PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>

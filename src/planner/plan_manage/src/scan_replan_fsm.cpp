@@ -1,5 +1,6 @@
 
 #include <plan_manage/scan_replan_fsm.h>
+#include "go2_collision.hpp"
 #include <array>
 #include <cmath>
 #include <sstream>
@@ -74,6 +75,8 @@ namespace
 
 namespace scan_planner
 {
+  SCANReplanFSM::SCANReplanFSM() = default;
+  SCANReplanFSM::~SCANReplanFSM() = default;
 
   void SCANReplanFSM::init(rclcpp::Node *node)
   {
@@ -116,6 +119,25 @@ namespace scan_planner
     self_double_cylinder_shift_ = load_parameter<double>(node_, "grid_map.double_cylinder_shift", 0.0);
     body_height_ = load_parameter<double>(node_, "grid_map.body_height", 0.4);
     self_inflation_frame_id_ = load_parameter<std::string>(node_, "grid_map.frame_id", "world");
+    const auto virtual_terrain_scene = load_parameter<std::string>(
+        node_, "fsm.virtual_terrain_scene", "");
+    if (!virtual_terrain_scene.empty())
+    {
+      const auto virtual_terrain_transform =
+          load_parameter<std::vector<double>>(
+              node_, "fsm.virtual_terrain_transform", {});
+      virtual_terrain_ = std::make_shared<Go2Collision>(
+          body_height_, self_double_cylinder_radius_,
+          self_double_cylinder_offset_, self_inflation_z_down_,
+          self_inflation_z_up_, self_double_cylinder_shift_,
+          body_height_);
+      virtual_terrain_->load(
+          virtual_terrain_scene, virtual_terrain_transform);
+      RCLCPP_INFO(
+          node_->get_logger(),
+          "Loaded virtual terrain reference: %s",
+          virtual_terrain_scene.c_str());
+    }
 
     if (navi_mode_ == NAVI_MODE::PRESET_TARGET)
     {
@@ -185,9 +207,17 @@ namespace scan_planner
         "self_inflation", rclcpp::QoS(1).reliable().transient_local());
 
     if (navi_mode_ == NAVI_MODE::MANUAL_TARGET)
+    {
       goal_sub_ = node_->create_subscription<geometry_msgs::msg::PoseStamped>(
           "move_base_simple/goal", 1,
           std::bind(&SCANReplanFSM::rvizGoalCallback, this, std::placeholders::_1));
+      clicked_point_sub_ =
+          node_->create_subscription<geometry_msgs::msg::PointStamped>(
+              "clicked_point", 1,
+              std::bind(
+                  &SCANReplanFSM::clickedPointCallback,
+                  this, std::placeholders::_1));
+    }
     else if (navi_mode_ == NAVI_MODE::REFERENCE_PATH)
       path_sub_ = node_->create_subscription<nav_msgs::msg::Path>(
           "initial_path", 1, std::bind(&SCANReplanFSM::pathCallback, this, std::placeholders::_1));
@@ -226,11 +256,85 @@ namespace scan_planner
 
   void SCANReplanFSM::rvizGoalCallback(geometry_msgs::msg::PoseStamped::ConstSharedPtr msg)
   {
-    acceptNavigationGoal(msg, false);
+    acceptNavigationGoal(msg, false, false);
+  }
+
+  void SCANReplanFSM::clickedPointCallback(
+      geometry_msgs::msg::PointStamped::ConstSharedPtr msg)
+  {
+    if (!msg ||
+        !std::isfinite(msg->point.x) ||
+        !std::isfinite(msg->point.y) ||
+        !std::isfinite(msg->point.z))
+      return;
+
+    auto goal = std::make_shared<geometry_msgs::msg::PoseStamped>();
+    goal->header = msg->header;
+    goal->pose.position = msg->point;
+    goal->pose.orientation.w = 1.0;
+    acceptNavigationGoal(goal, false, true);
+  }
+
+  bool SCANReplanFSM::resolveGoalBodyZ(
+    const geometry_msgs::msg::PoseStamped &goal,
+    geometry_msgs::msg::PoseStamped &resolved,
+    bool surface_hint) const
+  {
+    if (!planner_manager_ || !planner_manager_->grid_map_)
+      return false;
+
+    const Eigen::Vector2d goal_xy(
+        goal.pose.position.x, goal.pose.position.y);
+    double goal_body_z = 0.0;
+    const auto &grid_map = *planner_manager_->grid_map_;
+    if (surface_hint && virtual_terrain_ &&
+        std::isfinite(goal.pose.position.z))
+    {
+      double scene_surface_z = 0.0;
+      if (virtual_terrain_->supportHeight(
+              goal_xy.x(), goal_xy.y(), goal.pose.position.z,
+              scene_surface_z) &&
+          std::abs(scene_surface_z - goal.pose.position.z) <= 0.10)
+      {
+        resolved = goal;
+        resolved.pose.position.z =
+            scene_surface_z + body_height_;
+        return std::isfinite(resolved.pose.position.z);
+      }
+    }
+    if (grid_map.getTerrainBodyZ(goal_xy, goal_body_z))
+    {
+      resolved = goal;
+      resolved.pose.position.z = goal_body_z;
+      return std::isfinite(goal_body_z);
+    }
+
+    if (virtual_terrain_)
+    {
+      const double current_surface_z = odom_pos_(2) - body_height_;
+      double scene_surface_z = 0.0;
+      if (virtual_terrain_->supportHeight(
+              goal_xy.x(), goal_xy.y(), current_surface_z,
+              scene_surface_z))
+      {
+        resolved = goal;
+        resolved.pose.position.z =
+            scene_surface_z + body_height_;
+        return true;
+      }
+    }
+
+    if (!grid_map.getObservedTerrainBodyZ(goal_xy, goal_body_z))
+      return false;
+
+    resolved = goal;
+    resolved.pose.position.z = goal_body_z;
+    return std::isfinite(goal_body_z);
   }
 
   void SCANReplanFSM::acceptNavigationGoal(
-    const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg, bool mission)
+    const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg,
+    bool mission, bool surface_hint)
   {
     if (!msg)
       return;
@@ -291,8 +395,37 @@ namespace scan_planner
       resetMissionLoopMonitor();
     }
 
-    auto goal = *msg;
-    goal.pose.position.z = odom_pos_(2);
+    geometry_msgs::msg::PoseStamped goal;
+    if (!resolveGoalBodyZ(*msg, goal, surface_hint))
+    {
+      if (mission)
+      {
+        RCLCPP_WARN(
+            node_->get_logger(),
+            "Reject mission goal: no reachable terrain under [%.2f, %.2f]",
+            msg->pose.position.x, msg->pose.position.y);
+        publishNavigationStatus(
+            "plan_rejected",
+            "No reachable terrain under the requested goal", goal_id);
+        mission_goal_ = false;
+        navigation_goal_id_.clear();
+        navigation_requested_xy_.setZero();
+        resetMissionLoopMonitor();
+        return;
+      }
+
+      // Upstream SCAN accepts 2D goals without requiring the target cell to
+      // have been observed. Keep that fallback for empty RViz areas while
+      // using the resolved 2.5D surface height whenever one is available.
+      goal = *msg;
+      goal.pose.position.z = odom_pos_(2);
+      RCLCPP_WARN(
+          node_->get_logger(),
+          "No terrain observed under RViz goal [%.2f, %.2f]; "
+          "trying approximate goal at current body z %.3f",
+          msg->pose.position.x, msg->pose.position.y,
+          goal.pose.position.z);
+    }
     auto path = std::make_shared<nav_msgs::msg::Path>();
     path->header = goal.header;
     path->poses.push_back(goal);
@@ -479,7 +612,14 @@ namespace scan_planner
 
     constexpr double sample_dt = 0.05;
     const int sample_num = std::max(1, static_cast<int>(std::ceil(duration / sample_dt)));
-    const Eigen::Vector3d final_pt = global_data.global_traj_.evaluate(duration);
+    const auto resolveTerrain = [&](Eigen::Vector3d point) {
+      double body_z = 0.0;
+      if (map->getTerrainBodyZ(point.head<2>(), body_z))
+        point(2) = body_z;
+      return point;
+    };
+    const Eigen::Vector3d final_pt =
+        resolveTerrain(global_data.global_traj_.evaluate(duration));
     const Eigen::Vector3d final_prev = global_data.global_traj_.evaluate(duration * (sample_num - 1) / sample_num);
     const int final_occ = map->getInflateOccupancy(final_pt, estimateYawFromSegment(final_prev, final_pt));
     if (final_occ <= 0)
@@ -489,7 +629,8 @@ namespace scan_planner
     {
       const double t = duration * i / sample_num;
       const double prev_t = duration * std::max(0, i - 1) / sample_num;
-      const Eigen::Vector3d pt = global_data.global_traj_.evaluate(t);
+      const Eigen::Vector3d pt =
+          resolveTerrain(global_data.global_traj_.evaluate(t));
       const Eigen::Vector3d prev_pt = global_data.global_traj_.evaluate(prev_t);
 
       if (map->getInflateOccupancy(pt, estimateYawFromSegment(prev_pt, pt)) == 0)
@@ -983,6 +1124,16 @@ namespace scan_planner
           current_wp_ = 0;
         }
 
+        if ((end_pt_ - odom_pos_).norm() >= 0.2)
+        {
+          changeFSMExecState(REPLAN_TRAJ, "FSM");
+          return;
+        }
+
+        std_msgs::msg::Bool cancel;
+        cancel.data = true;
+        if (cancel_execution_pub_)
+          cancel_execution_pub_->publish(cancel);
         have_target_ = false;
         if (!navigation_goal_id_.empty())
           finishNavigationGoal();

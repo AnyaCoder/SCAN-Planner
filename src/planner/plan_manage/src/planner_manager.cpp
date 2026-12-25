@@ -1,7 +1,9 @@
-// #include <fstream>
 #include <plan_manage/planner_manager.h>
 #include <plan_manage/motion_limits.hpp>
+#include <plan_manage/terrain_trajectory.hpp>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <thread>
 
 namespace scan_planner
@@ -37,6 +39,69 @@ namespace scan_planner
 
       points.front()(2) = start_z;
       points.back()(2) = target_z;
+    }
+
+    bool applyTerrainHeightToControlPoints(
+        Eigen::MatrixXd &control_points, GridMap &grid_map)
+    {
+      bool changed = false;
+      for (int col = 0; col < control_points.cols(); ++col)
+      {
+        double support_height = 0.0;
+        const Eigen::Vector2d xy =
+            control_points.col(col).head<2>();
+        if (!grid_map.getTerrainBodyZ(xy, support_height))
+          continue;
+        if (std::abs(control_points(2, col) - support_height) < 1e-6)
+          continue;
+        control_points(2, col) = support_height;
+        changed = true;
+      }
+      return changed;
+    }
+
+    bool checkTerrainTrajectory(
+        const UniformBspline &trajectory, GridMap &grid_map)
+    {
+      const double max_step = grid_map.getMaxStepHeight();
+      const double tolerance = grid_map.getTerrainStepTolerance();
+      const double resolution = grid_map.getResolution();
+      const double duration = trajectory.getTimeSum();
+      constexpr double kSampleDt = 0.02;
+
+      // TerrainSupport has already established a recursive chain of reachable
+      // steps. The continuous spline intentionally interpolates its height
+      // across several discrete treads, so it must not be compared to the
+      // exact tread under every XY sample. Only reject sampled terrain jumps
+      // that exceed the configured per-cell step budget.
+      Eigen::Vector3d previous = trajectory.evaluateDeBoorT(0.0);
+      double previous_terrain_z = 0.0;
+      bool previous_has_terrain =
+          grid_map.getTerrainBodyZ(previous.head<2>(), previous_terrain_z);
+      const int sample_count = std::max(
+          1, static_cast<int>(std::ceil(duration / kSampleDt)));
+      for (int sample = 1; sample <= sample_count; ++sample)
+      {
+        const double t = duration * sample / sample_count;
+        const Eigen::Vector3d current =
+            trajectory.evaluateDeBoorT(t);
+        double terrain_z = 0.0;
+        const bool has_terrain =
+            grid_map.getTerrainBodyZ(current.head<2>(), terrain_z);
+        if (has_terrain && previous_has_terrain)
+        {
+          const double horizontal_distance =
+              (current.head<2>() - previous.head<2>()).norm();
+          if (!terrainStepFitsTravel(
+                  previous_terrain_z, terrain_z, horizontal_distance,
+                  resolution, max_step, tolerance))
+            return false;
+        }
+        previous = current;
+        previous_terrain_z = terrain_z;
+        previous_has_terrain = has_terrain;
+      }
+      return true;
     }
   } // namespace
 
@@ -258,15 +323,13 @@ namespace scan_planner
           }
         }
 
-        double sample_length = 0;
         double cps_dist = pp_.ctrl_pt_dist * 1.5; // cps_dist will be divided by 1.5 in the next
-        size_t id = 0;
         do
         {
           cps_dist /= 1.5;
           point_set.clear();
-          sample_length = 0;
-          id = 0;
+          double sample_length = 0;
+          size_t id = 0;
           while ((id <= pseudo_arc_length.size() - 2) && sample_length <= pseudo_arc_length.back())
           {
             if (sample_length >= pseudo_arc_length[id] && sample_length < pseudo_arc_length[id + 1])
@@ -295,6 +358,12 @@ namespace scan_planner
     } while (flag_regenerate);
 
     applyLinearZReference(point_set, start_pt(2), local_target_pt(2));
+    for (auto &point : point_set)
+    {
+      double support_height = 0.0;
+      if (grid_map_->getTerrainBodyZ(point.head<2>(), support_height))
+        point.z() = support_height;
+    }
 
     Eigen::MatrixXd ctrl_pts;
     UniformBspline::parameterizeToBspline(ts, point_set, start_end_derivatives, ctrl_pts);
@@ -340,9 +409,33 @@ namespace scan_planner
         pos = UniformBspline(optimal_control_points, 3, ts);
     }
 
+    // The optimizer may flatten or advance Z to satisfy its smoothness costs.
+    // Project the refined control points back onto the measured 2.5D support
+    // so the height follower does not climb into a nearby railing before the
+    // robot reaches that stair tread.
+    Eigen::MatrixXd terrain_ctrl_pts = pos.getControlPoint();
+    if (applyTerrainHeightToControlPoints(terrain_ctrl_pts, *grid_map_))
+    {
+      pos = UniformBspline(terrain_ctrl_pts, 3, ts);
+      pos.setPhysicalLimits(
+          pp_.max_vel_, pp_.max_acc_, pp_.feasibility_tolerance_);
+      double terrain_ratio = 1.0;
+      if (!pos.checkFeasibility(terrain_ratio, false) &&
+          std::isfinite(terrain_ratio) && terrain_ratio > 1.0)
+        pos.lengthenTime(std::min(terrain_ratio, 3.0));
+    }
+
     if (!flag_step_2_success || !checkDynamicFeasibility(pos))
     {
       printf("\033[34mThis refined trajectory is unsafe or dynamically infeasible. Skip publishing it.\n\033[0m");
+      continuous_failures_count_++;
+      return false;
+    }
+    if (!checkTerrainTrajectory(pos, *grid_map_))
+    {
+      RCLCPP_WARN(
+          node_->get_logger(),
+          "Refined trajectory violates the terrain support constraint");
       continuous_failures_count_++;
       return false;
     }
@@ -355,7 +448,6 @@ namespace scan_planner
     cout << "total time:\033[42m" << (t_init + t_opt + t_refine)
          << "\033[0m,optimize:" << (t_init + t_opt) << ",refine:" << t_refine << endl;
 
-    // success. YoY
     continuous_failures_count_ = 0;
     return true;
   }
@@ -419,11 +511,6 @@ namespace scan_planner
     }
 
     inter_points.push_back(points.back());
-
-    // for ( int i=0; i<inter_points.size(); i++ )
-    // {
-    //   cout << inter_points[i].transpose() << endl;
-    // }
 
     // write position matrix
     int pt_num = inter_points.size();
@@ -525,7 +612,6 @@ namespace scan_planner
 
     Eigen::MatrixXd ctrl_pts; // = traj.getControlPoint()
 
-    // std::cout << "ratio: " << ratio << std::endl;
     reparamBspline(traj, start_end_derivative, ratio, ctrl_pts, ts, t_inc);
 
     traj = UniformBspline(ctrl_pts, 3, ts);
@@ -590,8 +676,6 @@ namespace scan_planner
   {
     double time_origin = bspline.getTimeSum();
     int seg_num = bspline.getControlPoint().cols() - 3;
-    // double length = bspline.getLength(0.1);
-    // int seg_num = ceil(length / pp_.ctrl_pt_dist);
 
     bspline.lengthenTime(ratio);
     double duration = bspline.getTimeSum();

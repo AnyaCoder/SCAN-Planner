@@ -11,7 +11,7 @@ scan_planner_node:
     fsm.fail_safe: true
     fsm.max_replan_fail_count: 5
     fsm.replan_cooldown: 0.2
-    fsm.recovery_backup_enable: true
+    fsm.recovery_backup_enable: false
     fsm.recovery_backup_distance: 0.35
     fsm.recovery_min_distance: 0.12
     fsm.recovery_speed: 0.15
@@ -29,8 +29,14 @@ scan_planner_node:
     grid_map.obstacle_decay_en: true
     grid_map.obstacle_decay_time: 0.5
     grid_map.obstacle_decay_check_period: 0.2
-    grid_map.double_cylinder_radius: 0.18
-    grid_map.double_cylinder_offset: 0.18
+    grid_map.double_cylinder_radius: 0.215
+    grid_map.double_cylinder_offset: 0.20
+    grid_map.max_step_height: 0.20
+    grid_map.terrain_step_tolerance: 0.01
+    grid_map.terrain_max_relative_height: 1.20
+    grid_map.terrain_gap_bridge_distance: 0.12
+    grid_map.terrain_robot_seed_radius: 0.55
+    grid_map.terrain_support_hold_sec: 0.30
     grid_map.body_height: 0.4
     grid_map.obstacles_inflation_z_up: 0.1
     grid_map.obstacles_inflation_z_down: 0.4
@@ -38,7 +44,7 @@ scan_planner_node:
     grid_map.sliding_map_frame_id: sliding_map
     grid_map.ground_height: 0.0
     grid_map.sensor_type: lidar
-    grid_map.cloud_is_world: true
+    grid_map.cloud_is_world: false
     grid_map.need_extrinsic: false
 
     grid_map.cx: 321.04638671875
