@@ -2,45 +2,26 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <stdexcept>
 
 using namespace std;
 using namespace Eigen;
 
-AStar::~AStar()
-{
-    if (!GridNodeMap_)
-        return;
-    for (int i = 0; i < POOL_SIZE_(0); i++)
-    {
-        for (int j = 0; j < POOL_SIZE_(1); j++)
-        {
-            for (int k = 0; k < POOL_SIZE_(2); k++)
-                delete GridNodeMap_[i][j][k];
-            delete[] GridNodeMap_[i][j];
-        }
-        delete[] GridNodeMap_[i];
-    }
-    delete[] GridNodeMap_;
-}
-
 void AStar::initGridMap(GridMap::Ptr occ_map, const Eigen::Vector3i pool_size)
 {
+    if ((pool_size.array() <= 0).any())
+        throw std::invalid_argument("A-star pool size must be positive");
+
     POOL_SIZE_ = pool_size;
     CENTER_IDX_ = pool_size / 2;
 
-    GridNodeMap_ = new GridNodePtr **[POOL_SIZE_(0)];
-    for (int i = 0; i < POOL_SIZE_(0); i++)
-    {
-        GridNodeMap_[i] = new GridNodePtr *[POOL_SIZE_(1)];
-        for (int j = 0; j < POOL_SIZE_(1); j++)
-        {
-            GridNodeMap_[i][j] = new GridNodePtr[POOL_SIZE_(2)];
-            for (int k = 0; k < POOL_SIZE_(2); k++)
-            {
-                GridNodeMap_[i][j][k] = new GridNode;
-            }
-        }
-    }
+    openHeap_.clear();
+    gridPath_.clear();
+    gridNodes_.clear();
+    gridNodes_.resize(
+        static_cast<std::size_t>(pool_size(0)) *
+        static_cast<std::size_t>(pool_size(1)) *
+        static_cast<std::size_t>(pool_size(2)));
 
     grid_map_ = occ_map;
 }
@@ -72,18 +53,14 @@ double AStar::getDiagHeu(GridNodePtr node1, GridNodePtr node2)
     return h;
 }
 
-vector<GridNodePtr> AStar::retrievePath(GridNodePtr current)
+void AStar::retrievePath(GridNodePtr current)
 {
-    vector<GridNodePtr> path;
-    path.push_back(current);
-
-    while (current->cameFrom != nullptr)
+    gridPath_.clear();
+    while (current != nullptr)
     {
+        gridPath_.push_back(current);
         current = current->cameFrom;
-        path.push_back(current);
     }
-
-    return path;
 }
 
 bool AStar::adjustStartEndPoints(Vector3d &start_pt, Vector3d &end_pt)
@@ -133,6 +110,7 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
 {
     const auto time_1 = std::chrono::steady_clock::now();
     ++rounds_;
+    openHeap_.clear();
 
     step_size_ = step_size;
     inv_step_size_ = 1 / step_size;
@@ -173,11 +151,10 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
         return static_cast<int>((z - center_(2)) * inv_step_size_ + 0.5) + CENTER_IDX_(2);
     };
 
-    GridNodePtr startPtr = GridNodeMap_[start_idx(0)][start_idx(1)][start_idx(2)];
-    GridNodePtr endPtr = GridNodeMap_[end_idx(0)][end_idx(1)][end_idx(2)];
+    GridNodePtr startPtr = nodeAt(start_idx);
+    GridNodePtr endPtr = nodeAt(end_idx);
 
-    std::priority_queue<GridNodePtr, std::vector<GridNodePtr>, NodeComparator> empty;
-    openSet_.swap(empty);
+    const NodeComparator compare;
 
     GridNodePtr neighborPtr = nullptr;
     GridNodePtr current = nullptr;
@@ -190,20 +167,22 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
     startPtr->fScore = getHeu(startPtr, endPtr);
     startPtr->state = GridNode::OPENSET; //put start node in open set
     startPtr->cameFrom = nullptr;
-    openSet_.push(startPtr); //put start in open set
+    openHeap_.push_back(startPtr);
+    std::push_heap(openHeap_.begin(), openHeap_.end(), compare);
 
     double tentative_gScore;
 
     int num_iter = 0;
-    while (!openSet_.empty())
+    while (!openHeap_.empty())
     {
         num_iter++;
-        current = openSet_.top();
-        openSet_.pop();
+        std::pop_heap(openHeap_.begin(), openHeap_.end(), compare);
+        current = openHeap_.back();
+        openHeap_.pop_back();
 
         if (current->index(0) == endPtr->index(0) && current->index(1) == endPtr->index(1) && current->index(2) == endPtr->index(2))
         {
-            gridPath_ = retrievePath(current);
+            retrievePath(current);
             return ASTAR_RET::SUCCESS;
         }
         current->state = GridNode::CLOSEDSET; //move current node from open set to closed set.
@@ -230,7 +209,7 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                     continue;
                 }
 
-                neighborPtr = GridNodeMap_[neighborIdx(0)][neighborIdx(1)][neighborIdx(2)];
+                neighborPtr = nodeAt(neighborIdx);
                 neighborPtr->index = neighborIdx;
 
                 bool flag_explored = neighborPtr->rounds == rounds_;
@@ -259,7 +238,8 @@ ASTAR_RET AStar::AstarSearch(const double step_size, Vector3d start_pt, Vector3d
                     neighborPtr->cameFrom = current;
                     neighborPtr->gScore = tentative_gScore;
                     neighborPtr->fScore = tentative_gScore + getHeu(neighborPtr, endPtr);
-                    openSet_.push(neighborPtr); //put neighbor in open set and record it.
+                    openHeap_.push_back(neighborPtr);
+                    std::push_heap(openHeap_.begin(), openHeap_.end(), compare);
                 }
                 else if (tentative_gScore < neighborPtr->gScore)
                 { //in open set and need update

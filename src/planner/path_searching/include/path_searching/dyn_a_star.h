@@ -2,10 +2,10 @@
 #define _DYN_A_STAR_H_
 
 #include <Eigen/Eigen>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <plan_env/grid_map.h>
-#include <queue>
 #include <rclcpp/rclcpp.hpp>
 #include <vector>
 
@@ -61,10 +61,12 @@ private:
 
 	inline Eigen::Vector3d Index2Coord(const Eigen::Vector3i &index) const;
 	inline bool Coord2Index(const Eigen::Vector3d &pt, Eigen::Vector3i &idx) const;
+	inline std::size_t nodeIndex(const Eigen::Vector3i &index) const;
+	inline GridNodePtr nodeAt(const Eigen::Vector3i &index);
 
 	inline int checkOccupancy(const Eigen::Vector3d &pos, const double yaw) { return grid_map_->getInflateOccupancy(pos, yaw); }
 
-	std::vector<GridNodePtr> retrievePath(GridNodePtr current);
+	void retrievePath(GridNodePtr current);
 
 	double step_size_{1.0}, inv_step_size_{1.0};
 	Eigen::Vector3d center_{Eigen::Vector3d::Zero()};
@@ -74,8 +76,8 @@ private:
 
 	std::vector<GridNodePtr> gridPath_;
 
-	GridNodePtr ***GridNodeMap_{nullptr};
-	std::priority_queue<GridNodePtr, std::vector<GridNodePtr>, NodeComparator> openSet_;
+	std::vector<GridNode> gridNodes_;
+	std::vector<GridNodePtr> openHeap_;
 
 	int rounds_{0};
 
@@ -83,7 +85,6 @@ public:
 	typedef std::shared_ptr<AStar> Ptr;
 
 	AStar() = default;
-	~AStar();
 
 	void initGridMap(GridMap::Ptr occ_map, const Eigen::Vector3i pool_size);
 
@@ -100,6 +101,17 @@ inline double AStar::getHeu(GridNodePtr node1, GridNodePtr node2)
 inline Eigen::Vector3d AStar::Index2Coord(const Eigen::Vector3i &index) const
 {
 	return ((index - CENTER_IDX_).cast<double>() * step_size_) + center_;
+}
+
+inline std::size_t AStar::nodeIndex(const Eigen::Vector3i &index) const
+{
+	return (static_cast<std::size_t>(index(0)) * POOL_SIZE_(1) + index(1)) *
+	         POOL_SIZE_(2) + index(2);
+}
+
+inline GridNodePtr AStar::nodeAt(const Eigen::Vector3i &index)
+{
+	return &gridNodes_[nodeIndex(index)];
 }
 
 inline bool AStar::Coord2Index(const Eigen::Vector3d &pt, Eigen::Vector3i &idx) const
