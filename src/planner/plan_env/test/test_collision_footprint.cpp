@@ -260,32 +260,32 @@ TEST_F(CollisionFootprintTest, DisplayIntensityFollowsCurrentSupportHeight)
   EXPECT_NEAR(find_intensity(*cloud_, raised_voxel), 0.4, 1e-4);
 }
 
-TEST_F(CollisionFootprintTest, InflatedCloudRespectsVisibleHeight)
+TEST_F(CollisionFootprintTest, InflatedCloudPublishesAllScannedOccupancy)
 {
   publishPose(sensor_pose_pub_, Eigen::Vector3d(0.0, 0.0, 1.025));
   const Eigen::Vector3d visible_obstacle(0.825, 0.025, 1.025);
-  const Eigen::Vector3d clipped_obstacle(0.825, 0.025, 2.525);
+  const Eigen::Vector3d lower_obstacle(0.825, 0.025, 0.525);
   map_->setOccupancy(visible_obstacle);
-  map_->setOccupancy(clipped_obstacle);
+  map_->setOccupancy(lower_obstacle);
 
   cloud_.reset();
   ASSERT_TRUE(waitForCloud(cloud_));
   EXPECT_TRUE(cloudContains(*cloud_, visible_obstacle));
-  EXPECT_FALSE(cloudContains(*cloud_, clipped_obstacle));
+  EXPECT_TRUE(cloudContains(*cloud_, lower_obstacle));
 }
 
-TEST_F(CollisionFootprintTest, SurfaceCloudRespectsSupportHeightLowerMargin)
+TEST_F(CollisionFootprintTest, SurfaceCloudPublishesAllScannedOccupancy)
 {
   prepareTerrainPose(1.025, 1.025);
   const Eigen::Vector3d visible_voxel(0.025, 0.025, 0.375);
-  const Eigen::Vector3d clipped_voxel(0.025, 0.025, 0.275);
+  const Eigen::Vector3d lower_voxel(0.025, 0.025, 0.275);
   map_->setOccupancy(visible_voxel);
-  map_->setOccupancy(clipped_voxel);
+  map_->setOccupancy(lower_voxel);
 
   surface_cloud_.reset();
   ASSERT_TRUE(waitForCloud(surface_cloud_));
   EXPECT_TRUE(cloudContains(*surface_cloud_, visible_voxel));
-  EXPECT_FALSE(cloudContains(*surface_cloud_, clipped_voxel));
+  EXPECT_TRUE(cloudContains(*surface_cloud_, lower_voxel));
 }
 
 TEST_F(CollisionFootprintTest, TerrainSeparatesSurfaceAndBodyHeight)

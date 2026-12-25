@@ -74,7 +74,7 @@ struct MappingParameters {
   double max_ray_length_;  // range of doing raycasting
 
   /* visualization */
-  double vis_height_, ground_height_;
+  double ground_height_;
 
   /* mapping sensor input */
   string sensor_type_;

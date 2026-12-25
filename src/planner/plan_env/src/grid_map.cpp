@@ -44,41 +44,26 @@ TerrainMapGeometry makeTerrainGeometry(
   return geometry;
 }
 
-bool visibleVoxelBounds(
+bool mappedVoxelBounds(
     const MappingParameters &params,
     const MappingData &data,
-    double min_visible_z,
     Eigen::Vector3i &min_idx,
     Eigen::Vector3i &max_idx)
 {
   min_idx = data.local_bound_min_.cwiseMax(params.map_bound_min_idx_);
   max_idx = data.local_bound_max_.cwiseMin(params.map_bound_max_idx_);
-  // Clip by voxel centers relative to the current foot-support height.
-  min_idx(2) = std::max(
-      min_idx(2),
-      static_cast<int>(
-          std::ceil(min_visible_z * params.resolution_inv_ - 0.5)));
-  if (data.has_ray_pose_)
-  {
-    const double visible_z = data.ray_pos_(2) + params.vis_height_;
-    max_idx(2) = std::min(
-        max_idx(2),
-        static_cast<int>(
-            std::floor(visible_z * params.resolution_inv_ - 0.5)));
-  }
   return min_idx(0) <= max_idx(0) && min_idx(1) <= max_idx(1) &&
          min_idx(2) <= max_idx(2);
 }
 
 template <typename Visitor>
-void visitVisibleVoxels(
+void visitMappedVoxels(
     const MappingParameters &params,
     const MappingData &data,
-    double min_visible_z,
     Visitor &&visitor)
 {
   Eigen::Vector3i min_idx, max_idx;
-  if (!visibleVoxelBounds(params, data, min_visible_z, min_idx, max_idx))
+  if (!mappedVoxelBounds(params, data, min_idx, max_idx))
     return;
 
   const auto localIndex = [](int id, int size) {
@@ -171,7 +156,6 @@ void GridMap::initMap(rclcpp::Node *node)
   load_parameter(node_, "grid_map.p_occ", mp_.p_occ_, -1.0);
   load_parameter(node_, "grid_map.max_ray_length", mp_.max_ray_length_, -0.1);
 
-  load_parameter(node_, "grid_map.vis_height", mp_.vis_height_, 0.3);
   // Keep the legacy parameter available to existing launch profiles.
   if (!node_->has_parameter("grid_map.show_occ_time"))
     node_->declare_parameter<bool>("grid_map.show_occ_time", false);
@@ -1246,10 +1230,9 @@ void GridMap::publishMap()
   cloud.points.reserve(4096);
   const double body_z = md_.sliding_map_frame_pos_.z();
   const double body_height = terrain_ ? terrain_->bodyZ(0.0) : 0.0;
-  const double min_visible_z = body_z - body_height - mp_.vis_height_;
 
-  visitVisibleVoxels(
-      mp_, md_, min_visible_z, [&](int x, int y, int z, int address) {
+  visitMappedVoxels(
+      mp_, md_, [&](int x, int y, int z, int address) {
         if (md_.occupancy_buffer_[address] < mp_.min_occupancy_log_)
           return;
         const double world_z = (z + 0.5) * mp_.resolution_;
@@ -1283,12 +1266,11 @@ void GridMap::publishMapInflate()
   cloud.points.reserve(4096);
   const double body_z = md_.sliding_map_frame_pos_.z();
   const double body_height = terrain_ ? terrain_->bodyZ(0.0) : 0.0;
-  const double min_visible_z = body_z - body_height - mp_.vis_height_;
 
   const std::vector<char> &inflate_buffer =
       md_.occupancy_buffer_inflate_;
-  visitVisibleVoxels(
-      mp_, md_, min_visible_z, [&](int x, int y, int z, int address) {
+  visitMappedVoxels(
+      mp_, md_, [&](int x, int y, int z, int address) {
         if (inflate_buffer[address] == 0)
           return;
         const double world_z = (z + 0.5) * mp_.resolution_;
