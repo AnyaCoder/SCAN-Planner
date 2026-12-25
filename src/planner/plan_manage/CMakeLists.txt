@@ -13,7 +13,6 @@ option(
 )
 
 find_package(ament_cmake REQUIRED)
-find_package(ament_index_cpp REQUIRED)
 find_package(bspline_opt REQUIRED)
 find_package(Eigen3 REQUIRED)
 find_package(geometry_msgs REQUIRED)
@@ -28,6 +27,7 @@ find_package(tf2 REQUIRED)
 find_package(tf2_geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(traj_utils REQUIRED)
+find_package(uniform_bspline REQUIRED)
 find_package(visualization_msgs REQUIRED)
 
 if(SCAN_BUILD_VISUAL_TOOLS)
@@ -39,17 +39,16 @@ if(SCAN_BUILD_VISUAL_TOOLS)
   find_package(rviz_common REQUIRED)
 endif()
 
-set(scan_planner_dependencies
-  ament_index_cpp bspline_opt geometry_msgs nav_msgs path_searching plan_env
-  rclcpp scan_planner_msgs sensor_msgs std_msgs tf2 tf2_geometry_msgs tf2_ros
-  traj_utils visualization_msgs)
+set(scan_planner_node_dependencies
+  bspline_opt geometry_msgs nav_msgs path_searching plan_env rclcpp
+  scan_planner_msgs sensor_msgs std_msgs traj_utils visualization_msgs)
 
 add_executable(scan_planner_node
   src/scan_planner_node.cpp
   src/scan_replan_fsm.cpp
   src/planner_manager.cpp)
 target_include_directories(scan_planner_node PRIVATE include)
-ament_target_dependencies(scan_planner_node ${scan_planner_dependencies})
+ament_target_dependencies(scan_planner_node ${scan_planner_node_dependencies})
 target_link_libraries(scan_planner_node Eigen3::Eigen)
 
 if(SCAN_BUILD_VISUAL_TOOLS)
@@ -73,14 +72,31 @@ if(SCAN_BUILD_VISUAL_TOOLS)
     plugins_description.xml)
 endif()
 
-foreach(target open_loop_controller closed_loop_controller go2_kinematic_sim go2_gait_publisher)
-  add_executable(${target} src/${target}.cpp)
-  target_include_directories(${target} PRIVATE include)
-  ament_target_dependencies(${target}
-    bspline_opt geometry_msgs nav_msgs rclcpp scan_planner_msgs sensor_msgs
-    std_msgs tf2 tf2_geometry_msgs tf2_ros)
-  target_link_libraries(${target} Eigen3::Eigen)
-endforeach()
+add_executable(open_loop_controller src/open_loop_controller.cpp)
+target_include_directories(open_loop_controller PRIVATE include)
+ament_target_dependencies(open_loop_controller
+  nav_msgs rclcpp scan_planner_msgs tf2 tf2_geometry_msgs)
+target_link_libraries(open_loop_controller
+  Eigen3::Eigen uniform_bspline::uniform_bspline)
+
+add_executable(closed_loop_controller src/closed_loop_controller.cpp)
+target_include_directories(closed_loop_controller PRIVATE include)
+ament_target_dependencies(closed_loop_controller
+  geometry_msgs nav_msgs rclcpp scan_planner_msgs std_msgs
+  tf2 tf2_geometry_msgs)
+target_link_libraries(closed_loop_controller
+  Eigen3::Eigen uniform_bspline::uniform_bspline)
+
+add_executable(go2_kinematic_sim src/go2_kinematic_sim.cpp)
+target_include_directories(go2_kinematic_sim PRIVATE include)
+ament_target_dependencies(go2_kinematic_sim
+  geometry_msgs nav_msgs rclcpp std_msgs tf2 tf2_geometry_msgs tf2_ros)
+target_link_libraries(go2_kinematic_sim Eigen3::Eigen)
+
+add_executable(go2_gait_publisher src/go2_gait_publisher.cpp)
+target_include_directories(go2_gait_publisher PRIVATE include)
+ament_target_dependencies(go2_gait_publisher
+  nav_msgs rclcpp sensor_msgs)
 
 install(TARGETS
   scan_planner_node open_loop_controller closed_loop_controller

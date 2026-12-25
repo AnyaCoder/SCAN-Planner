@@ -14,6 +14,7 @@ if [[ ${SCAN_AUTO_BUILD:-1} == 1 ]]; then
       scan_planner_msgs \
       plan_env \
       path_searching \
+      uniform_bspline \
       bspline_opt \
       traj_utils \
       scan_planner \

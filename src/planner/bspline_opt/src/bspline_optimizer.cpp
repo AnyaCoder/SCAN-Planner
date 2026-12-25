@@ -1,5 +1,4 @@
 #include "bspline_opt/bspline_optimizer.h"
-#include "bspline_opt/gradient_descent_optimizer.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -369,7 +368,9 @@ namespace scan_planner
     return a_star_paths;
   }
 
-  int BsplineOptimizer::earlyExit(void *func_data, const double *x, const double *g, const double fx, const double xnorm, const double gnorm, const double step, int n, int k, int ls)
+  int BsplineOptimizer::earlyExit(
+      void *func_data, const double *, const double *, double, double,
+      double, double, int, int, int)
   {
     BsplineOptimizer *opt = reinterpret_cast<BsplineOptimizer *>(func_data);
     // cout << "k=" << k << endl;
@@ -986,8 +987,10 @@ namespace scan_planner
       flag_occ = false;
       success = false;
 
-      double q[variable_num_];
-      memcpy(q, cps_.points.data() + 3 * start_id, variable_num_ * sizeof(q[0]));
+      std::vector<double> q(variable_num_);
+      memcpy(
+          q.data(), cps_.points.data() + 3 * start_id,
+          variable_num_ * sizeof(double));
 
       lbfgs::lbfgs_parameter_t lbfgs_params;
       lbfgs::lbfgs_load_default_parameters(&lbfgs_params);
@@ -997,7 +1000,10 @@ namespace scan_planner
 
       /* ---------- optimize ---------- */
       t1 = std::chrono::steady_clock::now();
-      int result = lbfgs::lbfgs_optimize(variable_num_, q, &final_cost, BsplineOptimizer::costFunctionRebound, NULL, BsplineOptimizer::earlyExit, this, &lbfgs_params);
+      int result = lbfgs::lbfgs_optimize(
+          variable_num_, q.data(), &final_cost,
+          BsplineOptimizer::costFunctionRebound, nullptr,
+          BsplineOptimizer::earlyExit, this, &lbfgs_params);
       t2 = std::chrono::steady_clock::now();
       double time_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
       double total_time_ms = std::chrono::duration<double, std::milli>(t2 - t0).count();
@@ -1079,10 +1085,12 @@ namespace scan_planner
     int end_id = this->cps_.points.cols() - order_;
     variable_num_ = 3 * (end_id - start_id);
 
-    double q[variable_num_];
+    std::vector<double> q(variable_num_);
     double final_cost;
 
-    memcpy(q, cps_.points.data() + 3 * start_id, variable_num_ * sizeof(q[0]));
+    memcpy(
+        q.data(), cps_.points.data() + 3 * start_id,
+        variable_num_ * sizeof(double));
 
     double origin_lambda4 = lambda4_;
     bool flag_safe = true;
@@ -1095,7 +1103,10 @@ namespace scan_planner
       lbfgs_params.max_iterations = 200;
       lbfgs_params.g_epsilon = 0.001;
 
-      int result = lbfgs::lbfgs_optimize(variable_num_, q, &final_cost, BsplineOptimizer::costFunctionRefine, NULL, NULL, this, &lbfgs_params);
+      int result = lbfgs::lbfgs_optimize(
+          variable_num_, q.data(), &final_cost,
+          BsplineOptimizer::costFunctionRefine, nullptr, nullptr,
+          this, &lbfgs_params);
       if (result == lbfgs::LBFGS_CONVERGENCE ||
           result == lbfgs::LBFGSERR_MAXIMUMITERATION ||
           result == lbfgs::LBFGS_ALREADY_MINIMIZED ||

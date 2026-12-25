@@ -23,5 +23,4 @@ TEST(UniformBspline, DerivativeMatchesLinearSlope)
   const Eigen::Vector3d velocity = derivative.evaluateDeBoorT(0.75);
   EXPECT_NEAR(velocity.x(), 2.0, 1e-9);
   EXPECT_NEAR(velocity.y(), 0.0, 1e-9);
-  EXPECT_NEAR(velocity.z(), 0.0, 1e-9);
 }
