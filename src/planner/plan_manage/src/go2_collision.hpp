@@ -4,9 +4,11 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -30,11 +32,180 @@ class Go2Collision
     Eigen::AlignedBox2d box;
     std::array<Point, 2> centers;
   };
+  struct Bounds3
+  {
+    std::array<double, 3> min;
+    std::array<double, 3> max;
+  };
+  struct BvhNode
+  {
+    Bounds3 bounds;
+    int begin{0};
+    int end{0};
+    int left{-1};
+    int right{-1};
+  };
   using Triangle = std::array<Vertex, 3>;
+  static constexpr int kBvhLeafSize = 8;
   std::vector<Triangle> triangles_;
-  std::vector<Polygon> polygons_;
+  std::vector<BvhNode> bvh_nodes_;
+  std::vector<uint32_t> bvh_order_;
+  bool indexed_{false};
   double base_z_, bottom_, top_, radius_, offset_, shift_, down_, up_, height_;
   double step_height_;
+
+  static Bounds3 emptyBounds()
+  {
+    Bounds3 bounds;
+    bounds.min.fill(std::numeric_limits<double>::infinity());
+    bounds.max.fill(-std::numeric_limits<double>::infinity());
+    return bounds;
+  }
+
+  static Bounds3 triangleBounds(const Triangle& triangle)
+  {
+    Bounds3 bounds = emptyBounds();
+    for (const auto& vertex : triangle)
+    {
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        bounds.min[axis] = std::min(bounds.min[axis], vertex[axis]);
+        bounds.max[axis] = std::max(bounds.max[axis], vertex[axis]);
+      }
+    }
+    return bounds;
+  }
+
+  static void extendBounds(Bounds3& target, const Bounds3& source)
+  {
+    for (int axis = 0; axis < 3; ++axis)
+    {
+      target.min[axis] = std::min(target.min[axis], source.min[axis]);
+      target.max[axis] = std::max(target.max[axis], source.max[axis]);
+    }
+  }
+
+  static bool boundsIntersect(const Bounds3& left, const Bounds3& right)
+  {
+    for (int axis = 0; axis < 3; ++axis)
+    {
+      if (left.max[axis] < right.min[axis] ||
+          right.max[axis] < left.min[axis])
+        return false;
+    }
+    return true;
+  }
+
+  static double triangleCenter(const Triangle& triangle, int axis)
+  {
+    return (triangle[0][axis] + triangle[1][axis] + triangle[2][axis]) / 3.0;
+  }
+
+  int buildBvhNode(int begin, int end)
+  {
+    const int node_index = static_cast<int>(bvh_nodes_.size());
+    bvh_nodes_.emplace_back();
+    Bounds3 bounds = emptyBounds();
+    Bounds3 centers = emptyBounds();
+    for (int position = begin; position < end; ++position)
+    {
+      const Triangle& triangle = triangles_[bvh_order_[position]];
+      const Bounds3 triangle_box = triangleBounds(triangle);
+      extendBounds(bounds, triangle_box);
+      for (int axis = 0; axis < 3; ++axis)
+      {
+        const double center = triangleCenter(triangle, axis);
+        centers.min[axis] = std::min(centers.min[axis], center);
+        centers.max[axis] = std::max(centers.max[axis], center);
+      }
+    }
+
+    bvh_nodes_[node_index].bounds = bounds;
+    bvh_nodes_[node_index].begin = begin;
+    bvh_nodes_[node_index].end = end;
+    if (end - begin <= kBvhLeafSize)
+      return node_index;
+
+    int split_axis = 0;
+    for (int axis = 1; axis < 3; ++axis)
+    {
+      if (centers.max[axis] - centers.min[axis] >
+          centers.max[split_axis] - centers.min[split_axis])
+        split_axis = axis;
+    }
+    const int middle = begin + (end - begin) / 2;
+    std::nth_element(
+        bvh_order_.begin() + begin,
+        bvh_order_.begin() + middle,
+        bvh_order_.begin() + end,
+        [this, split_axis](uint32_t left, uint32_t right) {
+          const double left_center =
+              triangleCenter(triangles_[left], split_axis);
+          const double right_center =
+              triangleCenter(triangles_[right], split_axis);
+          return left_center < right_center ||
+                 (left_center == right_center && left < right);
+        });
+    const int left = buildBvhNode(begin, middle);
+    const int right = buildBvhNode(middle, end);
+    bvh_nodes_[node_index].left = left;
+    bvh_nodes_[node_index].right = right;
+    return node_index;
+  }
+
+  void rebuildSpatialIndex()
+  {
+    bvh_nodes_.clear();
+    bvh_order_.clear();
+    indexed_ = false;
+    if (triangles_.empty())
+      return;
+
+    bvh_order_.resize(triangles_.size());
+    std::iota(bvh_order_.begin(), bvh_order_.end(), 0U);
+    bvh_nodes_.reserve(triangles_.size() / 2U + 1U);
+    buildBvhNode(0, static_cast<int>(triangles_.size()));
+    indexed_ = true;
+  }
+
+  template <typename Visitor>
+  bool visitCandidates(const Bounds3& query, Visitor&& visitor) const
+  {
+    if (!indexed_)
+    {
+      for (size_t index = 0; index < triangles_.size(); ++index)
+      {
+        if (boundsIntersect(triangleBounds(triangles_[index]), query) &&
+            visitor(index))
+          return true;
+      }
+      return false;
+    }
+
+    std::array<int, 64> stack{};
+    int stack_size = 1;
+    stack[0] = 0;
+    while (stack_size > 0)
+    {
+      const BvhNode& node = bvh_nodes_[stack[--stack_size]];
+      if (!boundsIntersect(node.bounds, query))
+        continue;
+      if (node.left < 0)
+      {
+        for (int position = node.begin; position < node.end; ++position)
+        {
+          const uint32_t index = bvh_order_[position];
+          if (boundsIntersect(triangleBounds(triangles_[index]), query) &&
+              visitor(index))
+            return true;
+        }
+        continue;
+      }
+      stack[stack_size++] = node.right;
+      stack[stack_size++] = node.left;
+    }
+    return false;
+  }
 
   Footprint footprint(double x, double y, double yaw, double margin = 0.0) const
   {
@@ -118,6 +289,28 @@ class Go2Collision
         top, -1);
   }
 
+  bool collidesInSlab(
+      double x, double y, double yaw,
+      double bottom, double top, double margin) const
+  {
+    const Footprint current = footprint(x, y, yaw, margin);
+    const double radius = radius_ + margin;
+    const double radius2 = radius * radius;
+    const Bounds3 query{
+        {current.box.min().x(), current.box.min().y(), bottom},
+        {current.box.max().x(), current.box.max().y(), top},
+    };
+    return visitCandidates(query, [&](uint32_t index) {
+      const auto clipped =
+          clipTriangle(triangles_[index], bottom, top);
+      if (clipped.empty())
+        return false;
+      const Polygon poly = makePolygon(clipped);
+      return polygonCollides(
+          poly, current.box, current.centers, radius2);
+    });
+  }
+
   void loadBinary(std::ifstream& file, const std::vector<double>& transform)
   {
     // Astra MP3DSCN1 v2 (astra/sim/mp3d/bundle.py), little endian.
@@ -150,17 +343,6 @@ class Go2Collision
     const double bottom_clearance = std::max(0.08, step_height_);
     bottom = base_z - down_ + bottom_clearance;
     top = std::min(base_z + up_, bottom + height_);
-  }
-
-  void addTriangleToSlab(const Triangle& triangle)
-  {
-    if (std::max({triangle[0].z(), triangle[1].z(), triangle[2].z()}) < bottom_ ||
-        std::min({triangle[0].z(), triangle[1].z(), triangle[2].z()}) > top_)
-      return;
-    const auto clipped = clipTriangle(triangle, bottom_, top_);
-    if (clipped.empty())
-      return;
-    polygons_.push_back(makePolygon(clipped));
   }
 
   void loadRoom(std::ifstream& file)
@@ -230,13 +412,16 @@ class Go2Collision
   void load(const std::string& path, const std::vector<double>& transform)
   {
     triangles_.clear();
-    polygons_.clear();
+    bvh_nodes_.clear();
+    bvh_order_.clear();
+    indexed_ = false;
     std::ifstream file(path, std::ios::binary);
     if (!file) throw std::runtime_error("Cannot open collision scene " + path);
     if (path.size() >= 4 && path.substr(path.size()-4) == ".bin")
       loadBinary(file, transform);
     else
       loadRoom(file);
+    rebuildSpatialIndex();
   }
 
   void addTriangle(const Vertex& a, const Vertex& b, const Vertex& c)
@@ -245,7 +430,12 @@ class Go2Collision
       throw std::runtime_error("Non-finite collision geometry");
     const Triangle triangle{a, b, c};
     triangles_.push_back(triangle);
-    addTriangleToSlab(triangle);
+    if (indexed_)
+    {
+      bvh_nodes_.clear();
+      bvh_order_.clear();
+      indexed_ = false;
+    }
   }
 
   void setBaseZ(double base_z)
@@ -256,23 +446,12 @@ class Go2Collision
       return;
     base_z_ = base_z;
     slabFor(base_z_, bottom_, top_);
-    polygons_.clear();
-    for (const auto& triangle : triangles_)
-      addTriangleToSlab(triangle);
   }
 
   bool collides(double x, double y, double yaw, double margin = 0) const
   {
-    const Footprint current = footprint(x, y, yaw, margin);
-    const double radius = radius_ + margin;
-    const double radius2 = radius * radius;
-    for (const auto& poly : polygons_)
-    {
-      if (polygonCollides(
-              poly, current.box, current.centers, radius2))
-        return true;
-    }
-    return false;
+    return collidesInSlab(
+        x, y, yaw, bottom_, top_, margin);
   }
 
   bool collidesAtBaseZ(
@@ -282,23 +461,8 @@ class Go2Collision
       return true;
     double bottom = 0.0, top = 0.0;
     slabFor(base_z, bottom, top);
-    const Footprint current = footprint(x, y, yaw, margin);
-    const double radius = radius_ + margin;
-    const double radius2 = radius * radius;
-    for (const auto& triangle : triangles_)
-    {
-      if (std::max({triangle[0].z(), triangle[1].z(), triangle[2].z()}) < bottom ||
-          std::min({triangle[0].z(), triangle[1].z(), triangle[2].z()}) > top)
-        continue;
-      const auto clipped = clipTriangle(triangle, bottom, top);
-      if (clipped.empty())
-        continue;
-      const Polygon poly = makePolygon(clipped);
-      if (polygonCollides(
-              poly, current.box, current.centers, radius2))
-        return true;
-    }
-    return false;
+    return collidesInSlab(
+        x, y, yaw, bottom, top, margin);
   }
 
   bool supportHeight(
@@ -311,28 +475,28 @@ class Go2Collision
     constexpr double kMinVerticalNormal = 0.5;
     bool found = false;
     double best_distance = std::numeric_limits<double>::infinity();
-    for (const auto& triangle : triangles_)
-    {
+    const double infinity = std::numeric_limits<double>::infinity();
+    const Bounds3 query{
+        {x, y, -infinity},
+        {x, y, infinity},
+    };
+    visitCandidates(query, [&](uint32_t index) {
+      const Triangle& triangle = triangles_[index];
       const Vertex& a = triangle[0];
       const Vertex& b = triangle[1];
       const Vertex& c = triangle[2];
-      if (x < std::min({a.x(), b.x(), c.x()}) ||
-          x > std::max({a.x(), b.x(), c.x()}) ||
-          y < std::min({a.y(), b.y(), c.y()}) ||
-          y > std::max({a.y(), b.y(), c.y()}))
-        continue;
 
       const Eigen::Vector2d ab = (b - a).head<2>();
       const Eigen::Vector2d ac = (c - a).head<2>();
       const double determinant =
           ab.x() * ac.y() - ab.y() * ac.x();
       if (std::abs(determinant) < 1e-10)
-        continue;
+        return false;
 
       const Eigen::Vector3d normal = (b - a).cross(c - a);
       if (normal.norm() < 1e-10 ||
           std::abs(normal.z()) / normal.norm() < kMinVerticalNormal)
-        continue;
+        return false;
 
       const Eigen::Vector2d offset(x - a.x(), y - a.y());
       const double u =
@@ -342,7 +506,7 @@ class Go2Collision
           (ab.x() * offset.y() - ab.y() * offset.x()) /
           determinant;
       if (u < -1e-6 || v < -1e-6 || u + v > 1.0 + 1e-6)
-        continue;
+        return false;
 
       const double z = a.z() + u * (b.z() - a.z()) +
                        v * (c.z() - a.z());
@@ -355,7 +519,8 @@ class Go2Collision
         best_distance = distance;
         found = true;
       }
-    }
+      return false;
+    });
     return found;
   }
 
