@@ -6,3 +6,11 @@
     <description>Require explicit approval before publishing a VLM navigation goal.</description>
   </class>
 </library>
+<library path="screen_goal_tool">
+  <class
+    name="scan_planner/ScreenGoal"
+    type="scan_planner::ScreenGoalTool"
+    base_class_type="rviz_common::Tool">
+    <description>Set a goal by raycasting the cropped occupancy point cloud.</description>
+  </class>
+</library>

@@ -37,6 +37,7 @@ if(SCAN_BUILD_VISUAL_TOOLS)
   find_package(pluginlib REQUIRED)
   find_package(Qt5 REQUIRED COMPONENTS Network Widgets)
   find_package(rviz_common REQUIRED)
+  find_package(rviz_rendering REQUIRED)
 endif()
 
 set(scan_planner_node_dependencies
@@ -68,6 +69,14 @@ if(SCAN_BUILD_VISUAL_TOOLS)
     rclcpp rviz_common sensor_msgs std_msgs jsoncpp)
   target_link_libraries(vlm_approval_panel
     Qt5::Network Qt5::Widgets jsoncpp_lib ${OpenCV_LIBRARIES})
+
+  add_library(screen_goal_tool SHARED
+    src/screen_goal_tool.cpp
+    include/plan_manage/screen_goal_tool.hpp)
+  target_include_directories(screen_goal_tool PRIVATE include)
+  ament_target_dependencies(screen_goal_tool
+    geometry_msgs nav_msgs pluginlib rclcpp rviz_common rviz_rendering sensor_msgs)
+  target_link_libraries(screen_goal_tool Qt5::Widgets)
   pluginlib_export_plugin_description_file(rviz_common
     plugins_description.xml)
 endif()
@@ -105,6 +114,7 @@ install(TARGETS
 if(SCAN_BUILD_VISUAL_TOOLS)
   install(TARGETS yolo_overlay_node DESTINATION lib/${PROJECT_NAME})
   install(TARGETS vlm_approval_panel LIBRARY DESTINATION lib)
+  install(TARGETS screen_goal_tool LIBRARY DESTINATION lib)
 endif()
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME} OPTIONAL)

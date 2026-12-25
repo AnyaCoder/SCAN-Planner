@@ -2,6 +2,8 @@
 
 import os
 
+import yaml
+
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction
@@ -21,6 +23,13 @@ def _start_rviz(context):
     config = configs.get(selection, selection)
     if not os.path.isfile(config):
         raise RuntimeError(f"RViz config not found: {config}")
+    planner_config = os.path.join(share, "config", "planner.yaml")
+    with open(planner_config, encoding="utf-8") as stream:
+        planner_parameters = yaml.safe_load(stream)[
+            "scan_planner_node"
+        ]["ros__parameters"]
+    body_height = planner_parameters["grid_map.body_height"]
+    resolution = planner_parameters["grid_map.resolution"]
     remappings = []
     actions = []
     if os.environ.get("SCAN_PROFOCUS") == "1":
@@ -47,7 +56,11 @@ def _start_rviz(context):
             output="screen",
             arguments=["-d", config],
             remappings=remappings,
-            parameters=[{"use_sim_time": LaunchConfiguration("use_sim_time")}],
+            parameters=[{
+                "use_sim_time": LaunchConfiguration("use_sim_time"),
+                "grid_map.body_height": body_height,
+                "grid_map.resolution": resolution,
+            }],
         )
     ]
 
