@@ -68,12 +68,21 @@ docker compose exec foxy bash -lc '
 Without `SCAN_SIM_EPISODE`, the existing zero start pose is unchanged.
 The virtual launch uses `$SCAN_SIM_DATA_ROOT/astra/sim/scenes/go2_room.obj`
 for the default room and the episode scene cache for MP3D. The kinematic
-node clips triangles to a fixed body height once at startup. It checks both swept
-cylinders before integrating commands, including lateral motion and turns.
-The simulator overrides the planner's radius and offset in
+node reclips triangles to the current body slab after height changes and
+checks both swept cylinders before integrating commands, including lateral,
+turning, and vertical motion. If a combined command is blocked, safe rotation
+and safe translation are checked independently before stopping motion.
+Horizontal translation also uses character-controller style autostep:
+if the normal sweep is blocked, the simulator searches upward within the
+existing `max_step_height + terrain_step_tolerance` budget for a collision-free
+lift and rechecks the full swept path. A riser inside that budget is
+crossable; taller walls, railings and furniture remain blocking. The normal
+height follower still owns the base-height trajectory.
+The simulator overrides the planner profile in
 `sim/config/virtual_runtime.yaml`. The planner, RViz markers and motion
-checks share those horizontal dimensions. Both radii are 0.215 m.
-The centers are +0.165 and −0.235 m along the base x axis. The front
+checks share a radius of 0.215 m and center offset of 0.20 m. The
+simulator shifts the base origin by −0.035 m, placing the centers at
++0.165 and −0.235 m along the base x axis. The front
 disc covers the calibrated camera and folded front legs. The rear disc
 covers the bent rear knees in the standing pose. The overlap is 0.158 m
 wide at the narrowest point, covering the 0.0935 m URDF trunk box.
