@@ -73,6 +73,7 @@ public:
             receive_traj_ = recovery_active_ = false;
             turn_active_ = false;
             stop_hold_ticks_ = 10;
+            holdCurrentBaseHeight();
             publishStop();
             publishExecutionFrozen(false);
           }
@@ -83,8 +84,11 @@ public:
           receive_traj_ = recovery_active_ = false;
           target_yaw_ = msg->data;
           turn_active_ = true;
+          holdCurrentBaseHeight();
         });
     cmd_vel_pub_ = create_publisher<geometry_msgs::msg::Twist>("cmd_vel", 20);
+    desired_base_height_pub_ = create_publisher<std_msgs::msg::Float64>(
+        "planning/desired_base_height", 10);
     execution_frozen_pub_ = create_publisher<std_msgs::msg::Bool>("planning/go2_execution_frozen", 10);
     recovery_done_pub_ = create_publisher<std_msgs::msg::Bool>("planning/recovery_done", 10);
     cmd_timer_ = create_wall_timer(std::chrono::milliseconds(10),
@@ -130,6 +134,19 @@ private:
     execution_frozen_pub_->publish(msg);
   }
 
+  void publishDesiredBaseHeight(double height)
+  {
+    std_msgs::msg::Float64 msg;
+    msg.data = height;
+    desired_base_height_pub_->publish(msg);
+  }
+
+  void holdCurrentBaseHeight()
+  {
+    if (have_odom_)
+      publishDesiredBaseHeight(odom_pos_.z());
+  }
+
   void publishRecoveryDone()
   {
     std_msgs::msg::Bool msg;
@@ -146,6 +163,7 @@ private:
     recovery_active_ = true;
     recovery_end_time_ = now() + rclcpp::Duration::from_seconds(distance / recovery_speed_);
     stop_hold_ticks_ = 0;
+    holdCurrentBaseHeight();
     publishExecutionFrozen(false);
     RCLCPP_WARN(get_logger(), "Recovery backup: distance=%.3f m speed=%.3f m/s",
                 distance, recovery_speed_);
@@ -229,27 +247,23 @@ private:
     Eigen::Vector3d pos_des = traj_[0].evaluateDeBoorT(t_eval);
     const double yaw_error = normalizeAngle(estimateDesiredYaw(t_eval, pos_des) - odom_yaw_);
     const double yaw_command = std::clamp(kp_yaw_ * yaw_error, -max_vyaw_, max_vyaw_);
-    if (std::abs(yaw_error) > heading_error_threshold_)
-    {
-      publishExecutionFrozen(true);
-      publishStop(yaw_command);
-      last_update_time_ = current_time;
-      return;
-    }
-
     publishExecutionFrozen(false);
     exec_time_ = std::min(traj_duration_, exec_time_ + dt);
     last_update_time_ = current_time;
     pos_des = traj_[0].evaluateDeBoorT(exec_time_);
+    publishDesiredBaseHeight(pos_des.z());
     const Eigen::Vector3d vel_des = traj_[1].evaluateDeBoorT(exec_time_);
     const Eigen::Vector2d pos_error(pos_des.x() - odom_pos_.x(), pos_des.y() - odom_pos_.y());
     const double velocity_limit = cautious_mode_
         ? std::min(kCautiousVelocity, std::max(max_vx_, max_vy_)) : std::max(max_vx_, max_vy_);
+    const double translation_scale =
+        std::abs(yaw_error) > heading_error_threshold_ ? 0.35 : 1.0;
     const double acceleration_limit = cautious_mode_
         ? std::min(kCautiousAcceleration, max_acc_) : max_acc_;
     const Eigen::Vector2d vel_world = limitTranslation(
         Eigen::Vector2d(vel_des.x(), vel_des.y()) + kp_pos_ * pos_error,
-        last_velocity_world_, velocity_limit, acceleration_limit,
+        last_velocity_world_, velocity_limit * translation_scale,
+        acceleration_limit,
         (current_time - last_command_time_).seconds());
     const double c = std::cos(odom_yaw_);
     const double s = std::sin(odom_yaw_);
@@ -271,6 +285,7 @@ private:
   }
 
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr desired_base_height_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr execution_frozen_pub_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr recovery_done_pub_;
   rclcpp::Subscription<scan_planner_msgs::msg::Bspline>::SharedPtr bspline_sub_;

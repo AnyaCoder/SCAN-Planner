@@ -51,6 +51,5 @@ go2_gait_publisher:
     min_walk_speed: 0.05
     max_walk_speed: 1.0
     always_trot: false
-    hip_swing: 0.08
-    thigh_swing: 0.32
-    calf_swing: 0.42
+    stride_m: 0.05
+    lift_m: 0.06

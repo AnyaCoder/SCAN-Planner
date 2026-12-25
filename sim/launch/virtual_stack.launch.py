@@ -201,7 +201,11 @@ def _launch_setup(context):
             executable="go2_gait_publisher",
             name="go2_gait_publisher",
             output="screen",
-            parameters=[controllers_yaml, runtime_overrides],
+            parameters=[
+                controllers_yaml,
+                runtime_overrides,
+                {"stand_height": grid["grid_map.body_height"]},
+            ],
             remappings=[("body_pose", "/quad_0/body_pose")],
         ),
     ]

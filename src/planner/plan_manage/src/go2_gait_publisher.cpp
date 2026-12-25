@@ -1,7 +1,8 @@
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <memory>
+#include <stdexcept>
+#include <vector>
 
 #include <nav_msgs/msg/odometry.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -14,21 +15,31 @@ class Go2GaitPublisher : public rclcpp::Node
 public:
   Go2GaitPublisher() : Node("go2_gait_publisher")
   {
-    const double rate = declare_parameter<double>("rate", 60.0);
+    rate_ = declare_parameter<double>("rate", rate_);
     gait_frequency_ = declare_parameter<double>("gait_frequency", 2.2);
     min_walk_speed_ = declare_parameter<double>("min_walk_speed", 0.05);
     max_walk_speed_ = declare_parameter<double>("max_walk_speed", 1.0);
     always_trot_ = declare_parameter<bool>("always_trot", false);
-    hip_swing_ = declare_parameter<double>("hip_swing", 0.08);
-    thigh_swing_ = declare_parameter<double>("thigh_swing", 0.32);
-    calf_swing_ = declare_parameter<double>("calf_swing", 0.42);
+    stride_m_ = declare_parameter<double>("stride_m", stride_m_);
+    lift_m_ = declare_parameter<double>("lift_m", lift_m_);
+    stand_height_ = declare_parameter<double>(
+        "stand_height", stand_height_);
+    if (!std::isfinite(rate_) || rate_ <= 0.0 ||
+        !std::isfinite(gait_frequency_) || gait_frequency_ <= 0.0 ||
+        !std::isfinite(stride_m_) || stride_m_ < 0.0 ||
+        !std::isfinite(lift_m_) || lift_m_ < 0.0 ||
+        !std::isfinite(stand_height_) ||
+        stand_height_ <= kFootRadiusM)
+    {
+      throw std::invalid_argument("Invalid Go2 gait parameters");
+    }
 
     odom_sub_ = create_subscription<nav_msgs::msg::Odometry>(
         "body_pose", rclcpp::SensorDataQoS(),
         std::bind(&Go2GaitPublisher::odomCallback, this, std::placeholders::_1));
     joint_pub_ = create_publisher<sensor_msgs::msg::JointState>("joint_states", 10);
     timer_ = create_wall_timer(
-        std::chrono::duration<double>(1.0 / std::max(1.0, rate)),
+        std::chrono::duration<double>(1.0 / rate_),
         std::bind(&Go2GaitPublisher::timerCallback, this));
 
     joint_msg_.name = {
@@ -42,6 +53,10 @@ public:
 
 private:
   static constexpr double kPi = 3.14159265358979323846;
+  // Must match the Go2 URDF: trunk -> thigh and thigh -> foot.
+  static constexpr double kHipOffsetX = 0.1934;
+  static constexpr double kLinkLengthM = 0.213;
+  static constexpr double kFootRadiusM = 0.01;
 
   void odomCallback(const nav_msgs::msg::Odometry::ConstSharedPtr odom)
   {
@@ -83,45 +98,78 @@ private:
       return;
     }
     const double phase = 2.0 * kPi * gait_frequency_ * stamp.seconds();
-    fillLeg(0, phase, ratio, true);
+    fillLeg(0, phase, ratio, false);
     fillLeg(3, phase + kPi, ratio, false);
     fillLeg(6, phase + kPi, ratio, true);
-    fillLeg(9, phase, ratio, false);
-    joint_msg_.header.stamp = stamp;
-    joint_pub_->publish(joint_msg_);
+    fillLeg(9, phase, ratio, true);
+    publish(stamp);
   }
 
   void publishStance(const rclcpp::Time &stamp)
   {
-    const std::array<double, 12> stance = {
-        0.05, 0.82, -1.58, -0.05, 0.82, -1.58,
-        0.05, 0.95, -1.62, -0.05, 0.95, -1.62};
-    for (size_t i = 0; i < stance.size(); ++i)
+    fillLeg(0, 0.0, 0.0, false);
+    fillLeg(3, 0.0, 0.0, false);
+    fillLeg(6, 0.0, 0.0, true);
+    fillLeg(9, 0.0, 0.0, true);
+    publish(stamp, true);
+  }
+
+  void fillLeg(size_t offset, double phase, double ratio, bool rear)
+  {
+    const double sine = std::sin(phase);
+    const double contact_z = -(stand_height_ - kFootRadiusM);
+    const double foot_x =
+        (rear ? -kHipOffsetX : kHipOffsetX)
+        - stride_m_ * ratio * std::cos(phase);
+    const double foot_z =
+        contact_z + lift_m_ * ratio * std::max(0.0, sine);
+
+    const double x = foot_x - (rear ? -kHipOffsetX : kHipOffsetX);
+    const double down = -foot_z;
+    const double distance = std::hypot(x, down);
+    const double reach = std::clamp(
+        distance, 0.02, 2.0 * kLinkLengthM - 1e-6);
+    const double scale = reach / std::max(distance, 1e-9);
+    const double solved_x = x * scale;
+    const double solved_down = down * scale;
+    const double cosine =
+        (reach * reach - 2.0 * kLinkLengthM * kLinkLengthM)
+        / (2.0 * kLinkLengthM * kLinkLengthM);
+    const double calf = -std::acos(std::clamp(cosine, -1.0, 1.0));
+    const double thigh =
+        std::atan2(-solved_x, solved_down) - 0.5 * calf;
+
+    // Hip roll is fixed at zero so all four foot centers remain in their
+    // planted support columns; the vertical clearance is enforced by IK.
+    joint_msg_.position[offset] = 0.0;
+    joint_msg_.position[offset + 1] =
+        std::clamp(thigh, -1.2, 3.0);
+    joint_msg_.position[offset + 2] =
+        std::clamp(calf, -2.6, -0.30);
+  }
+
+  void publish(const rclcpp::Time &stamp, bool zero_velocity = false)
+  {
+    if (zero_velocity)
     {
-      joint_msg_.position[i] = stance[i];
-      joint_msg_.velocity[i] = 0.0;
+      std::fill(
+          joint_msg_.velocity.begin(), joint_msg_.velocity.end(), 0.0);
+    }
+    else
+    {
+      const double dt = (stamp - previous_stamp_).seconds();
+      const bool valid = has_previous_ && dt > 1e-4 && dt < 0.2;
+      for (size_t i = 0; i < joint_msg_.position.size(); ++i)
+      {
+        joint_msg_.velocity[i] = valid ?
+            (joint_msg_.position[i] - previous_positions_[i]) / dt : 0.0;
+      }
     }
     joint_msg_.header.stamp = stamp;
     joint_pub_->publish(joint_msg_);
-  }
-
-  void fillLeg(size_t offset, double phase, double ratio, bool left_side)
-  {
-    const double s = std::sin(phase), c = std::cos(phase), swing = std::max(0.0, s);
-    const double side = left_side ? 1.0 : -1.0;
-    const bool rear = offset >= 6;
-    const double thigh_stance = rear ? 0.95 : 0.82;
-    const double calf_stance = rear ? -1.62 : -1.58;
-    joint_msg_.position[offset] = side * (0.05 + hip_swing_ * ratio * 0.35 * s);
-    joint_msg_.position[offset + 1] = thigh_stance + thigh_swing_ * ratio * c;
-    joint_msg_.position[offset + 2] = calf_stance + calf_swing_ * ratio * swing - 0.10 * ratio * (1.0 - swing);
-    joint_msg_.position[offset] = std::clamp(joint_msg_.position[offset], -1.0, 1.0);
-    joint_msg_.position[offset + 1] = std::clamp(joint_msg_.position[offset + 1], -1.2, 3.0);
-    joint_msg_.position[offset + 2] = std::clamp(joint_msg_.position[offset + 2], -2.6, -0.9);
-    const double omega = 2.0 * kPi * gait_frequency_;
-    joint_msg_.velocity[offset] = side * hip_swing_ * ratio * 0.35 * c * omega;
-    joint_msg_.velocity[offset + 1] = -thigh_swing_ * ratio * s * omega;
-    joint_msg_.velocity[offset + 2] = calf_swing_ * ratio * (s > 0.0 ? c : 0.0) * omega;
+    previous_positions_ = joint_msg_.position;
+    previous_stamp_ = stamp;
+    has_previous_ = true;
   }
 
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr odom_sub_;
@@ -129,10 +177,16 @@ private:
   rclcpp::TimerBase::SharedPtr timer_;
   sensor_msgs::msg::JointState joint_msg_;
   rclcpp::Time last_odom_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time previous_stamp_{0, 0, RCL_ROS_TIME};
+  std::vector<double> previous_positions_;
   double horizontal_speed_{0.0}, last_odom_x_{0.0}, last_odom_y_{0.0};
   double gait_frequency_{2.2}, min_walk_speed_{0.05}, max_walk_speed_{1.0};
-  double hip_swing_{0.08}, thigh_swing_{0.32}, calf_swing_{0.42};
+  double rate_{60.0};
+  double stride_m_{0.05};
+  double lift_m_{0.06};
+  double stand_height_{0.40};
   bool always_trot_{false}, has_odom_{false}, has_prev_pose_{false};
+  bool has_previous_{false};
 };
 }  // namespace scan_planner
 
