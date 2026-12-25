@@ -18,7 +18,7 @@
 #include <std_msgs/msg/string.hpp>
 #include <std_msgs/msg/u_int64.hpp>
 #include <vector>
-#include <visualization_msgs/msg/marker.hpp>
+#include <visualization_msgs/msg/marker_array.hpp>
 
 #include <bspline_opt/bspline_optimizer.h>
 #include <istream>
@@ -174,7 +174,8 @@ namespace scan_planner
     void updateMissionLoopMonitor();
     bool withinNavigationGoalTolerance() const;
     void finishNavigationGoal();
-    rclcpp::Publisher<visualization_msgs::msg::Marker>::SharedPtr self_inflation_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr self_inflation_pub_;
+    visualization_msgs::msg::MarkerArray self_inflation_markers_;
 
     /* helper functions */
     bool callReboundReplan(bool flag_use_poly_init, bool flag_randomPolyTraj); // front-end and back-end method

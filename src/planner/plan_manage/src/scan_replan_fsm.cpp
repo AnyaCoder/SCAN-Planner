@@ -5,6 +5,7 @@
 #include <cmath>
 #include <sstream>
 #include <stdexcept>
+#include <visualization_msgs/msg/marker.hpp>
 
 namespace
 {
@@ -203,7 +204,7 @@ namespace scan_planner
         });
     execute_turn_pub_ = node_->create_publisher<std_msgs::msg::Float64>("planning/execute_turn", 10);
     cancel_execution_pub_ = node_->create_publisher<std_msgs::msg::Bool>("planning/cancel_execution", 10);
-    self_inflation_pub_ = node_->create_publisher<visualization_msgs::msg::Marker>(
+    self_inflation_pub_ = node_->create_publisher<visualization_msgs::msg::MarkerArray>(
         "self_inflation", rclcpp::QoS(1).reliable().transient_local());
 
     if (navi_mode_ == NAVI_MODE::MANUAL_TARGET)
@@ -892,22 +893,6 @@ namespace scan_planner
     const double z_down = std::max(0.0, self_inflation_z_down_);
     const double height = std::max(1e-3, z_up + z_down);
 
-    visualization_msgs::msg::Marker marker;
-    marker.header.frame_id = self_inflation_frame_id_.empty() ? "world" : self_inflation_frame_id_;
-    marker.header.stamp = node_->now();
-    marker.ns = "self_inflation";
-    marker.type = visualization_msgs::msg::Marker::CYLINDER;
-    marker.action = visualization_msgs::msg::Marker::ADD;
-    marker.pose.orientation.w = 1.0;
-    marker.scale.x = 2.0 * radius;
-    marker.scale.y = 2.0 * radius;
-    marker.scale.z = height;
-    marker.color.r = 0.1;
-    marker.color.g = 0.6;
-    marker.color.b = 1.0;
-    marker.color.a = 0.4;
-    marker.lifetime = rclcpp::Duration::from_seconds(0.2);
-
     Eigen::Vector3d center = odom_pos_;
     center(2) += 0.5 * (z_up - z_down);
 
@@ -917,17 +902,34 @@ namespace scan_planner
     Eigen::Vector3d front = center + self_double_cylinder_offset_ * heading;
     Eigen::Vector3d rear = center - self_double_cylinder_offset_ * heading;
 
-    marker.id = 0;
-    marker.pose.position.x = front(0);
-    marker.pose.position.y = front(1);
-    marker.pose.position.z = front(2);
-    self_inflation_pub_->publish(marker);
-
-    marker.id = 1;
-    marker.pose.position.x = rear(0);
-    marker.pose.position.y = rear(1);
-    marker.pose.position.z = rear(2);
-    self_inflation_pub_->publish(marker);
+    auto &markers = self_inflation_markers_.markers;
+    markers.resize(2);
+    const rclcpp::Time stamp = node_->now();
+    for (int id = 0; id < 2; ++id)
+    {
+      auto &marker = markers[id];
+      const Eigen::Vector3d &position = id == 0 ? front : rear;
+      marker.header.frame_id =
+          self_inflation_frame_id_.empty() ? "world" : self_inflation_frame_id_;
+      marker.header.stamp = stamp;
+      marker.ns = "self_inflation";
+      marker.id = id;
+      marker.type = visualization_msgs::msg::Marker::CYLINDER;
+      marker.action = visualization_msgs::msg::Marker::ADD;
+      marker.pose.orientation.w = 1.0;
+      marker.pose.position.x = position(0);
+      marker.pose.position.y = position(1);
+      marker.pose.position.z = position(2);
+      marker.scale.x = 2.0 * radius;
+      marker.scale.y = 2.0 * radius;
+      marker.scale.z = height;
+      marker.color.r = 0.1;
+      marker.color.g = 0.6;
+      marker.color.b = 1.0;
+      marker.color.a = 0.4;
+      marker.lifetime = rclcpp::Duration::from_seconds(0.2);
+    }
+    self_inflation_pub_->publish(self_inflation_markers_);
   }
 
   void SCANReplanFSM::changeFSMExecState(FSM_EXEC_STATE new_state, const std::string &pos_call)

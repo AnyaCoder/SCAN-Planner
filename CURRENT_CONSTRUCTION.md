@@ -54,9 +54,9 @@ host 服务用其中的 `world_from_scene` 和 `scene/textures` 缓存渲染点�
 启动时使用进程文件锁，并兼容检测尚未加锁的旧实例。只切换桥接时保留原有规划器和运动学节点。
 
 工作站桥接客户端、RViz 和候选点发布器使用独立 ROS 域。桥接程序
-`tools/scan_wifi_bridge.py` 对 `/self_inflation` 取消按话题限频，按 ID 分开保存
-前后圆柱的待发送消息和重连快照。客户端将原 200 ms 的圆柱显示寿命延至
-900 ms，断流后仍会过期。规划和碰撞检测不依赖此显示寿命。
+`tools/scan_wifi_bridge.py` 将 `/self_inflation` 前后两个圆柱作为一个
+`MarkerArray` 同帧发送，重连快照不会拆开双圆柱。客户端将原 200 ms 的圆柱
+显示寿命延至 900 ms，断流后仍会过期。规划和碰撞检测不依赖此显示寿命。
 仿真启动生成的 episode 参数保存在 `sim/run/sim_episode_parameters.yaml`。
 `default_real.rviz` 订阅 `/astra/candidates`，发布器通过
 `ASTRA_STATE_URL=http://10.126.56.7:10002/state` 读取仿真数据。

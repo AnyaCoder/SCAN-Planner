@@ -475,7 +475,7 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /goal_point
       Value: true
-    - Class: rviz_default_plugins/Marker
+    - Class: rviz_default_plugins/MarkerArray
       Enabled: true
       Name: Self Inflation
       Namespaces:

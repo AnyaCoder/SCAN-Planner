@@ -18,7 +18,7 @@ import threading
 import time
 import traceback
 import zlib
-from typing import NamedTuple, Optional
+from typing import NamedTuple
 from urllib.request import urlopen
 
 import rclpy
@@ -39,7 +39,7 @@ from nav_msgs.msg import Odometry, Path
 from sensor_msgs.msg import JointState, PointCloud2
 from std_msgs.msg import Bool, Float32, String
 from tf2_msgs.msg import TFMessage
-from visualization_msgs.msg import Marker
+from visualization_msgs.msg import Marker, MarkerArray
 
 MAGIC = b"SCWB"
 VERSION = 3
@@ -113,9 +113,13 @@ UPLINK = [
     ),
     Topic("/grid_map/sliding_map_bbox", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/goal_point", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
-    # The two cylinder markers share a topic and expire after 0.2 s.
-    # A per-topic throttle would drop the rear marker in each pair.
-    Topic("/self_inflation", "visualization_msgs/msg/Marker", Marker),
+    # Both cylinder markers travel together so throttling/coalescing cannot
+    # split the footprint.
+    Topic(
+        "/self_inflation",
+        "visualization_msgs/msg/MarkerArray",
+        MarkerArray,
+    ),
     Topic("/global_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/optimal_list", "visualization_msgs/msg/Marker", Marker, "reliable", 0.20),
     Topic("/quad_0/path", "nav_msgs/msg/Path", Path, "reliable", 0.20),
@@ -135,7 +139,7 @@ DOWNLINK = [
     ),
 ]
 
-TYPE_MAP = {topic.type_name: topic.message_cls for topic in UPLINK + DOWNLINK}
+UPLINK_BY_NAME = {topic.name: topic for topic in UPLINK}
 HEAVY_TOPIC_NAMES = frozenset(
     topic.name for topic in UPLINK if topic.message_cls is PointCloud2
 )
@@ -190,15 +194,30 @@ def is_heavy_topic(topic):
     return topic in HEAVY_TOPIC_NAMES
 
 
+def persistent_key(topic, payload):
+    if topic != "/tf_static":
+        return payload
+    message = deserialize_message(payload, TFMessage)
+    return tuple(
+        (
+            transform.header.frame_id,
+            transform.child_frame_id,
+            transform.transform.translation.x,
+            transform.transform.translation.y,
+            transform.transform.translation.z,
+            transform.transform.rotation.x,
+            transform.transform.rotation.y,
+            transform.transform.rotation.z,
+            transform.transform.rotation.w,
+        )
+        for transform in message.transforms
+    )
+
+
 class EncodedFrame(NamedTuple):
     topic: str
     wire: bytes
     heavy: bool
-    marker_id: Optional[int] = None
-
-    @property
-    def cache_key(self):
-        return self.topic, self.marker_id
 
 
 def make_qos(profile):
@@ -285,6 +304,8 @@ def recv_frame(sock, deadline=None):
 
 
 class ClientSession:
+    SEND_BATCH_LIMIT = 32
+
     def __init__(self, conn, peer, subscriptions=None):
         self.conn = conn
         self.peer = peer
@@ -309,7 +330,7 @@ class ClientSession:
             pending = (
                 self._heavy_pending if frame.heavy else self._fast_pending
             )
-            key = frame.cache_key
+            key = frame.topic
             pending[key] = frame
             pending.move_to_end(key)
             self._condition.notify()
@@ -347,8 +368,14 @@ class ClientSession:
             if item is None:
                 continue
             try:
-                self.conn.sendall(item.wire)
-                self.sent += 1
+                items = [item]
+                while len(items) < self.SEND_BATCH_LIMIT:
+                    queued = self.pop(0)
+                    if queued is None:
+                        break
+                    items.append(queued)
+                self.conn.sendall(b"".join(queued.wire for queued in items))
+                self.sent += len(items)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 break
         self.close()
@@ -425,7 +452,7 @@ class FrameStore:
         ]
 
     def push(self, frame, persistent=False):
-        key = frame.cache_key
+        key = frame.topic
         with self._lock:
             self._latest[key] = (time.monotonic(), frame, persistent)
             self._latest.move_to_end(key)
@@ -476,8 +503,7 @@ def synchronize_clock(conn):
 class ServerNode(Node):
     def __init__(self):
         super().__init__("scan_wifi_state_server")
-        self._uplink_specs = {topic.name: topic for topic in UPLINK}
-        self.store = FrameStore(self._uplink_specs)
+        self.store = FrameStore(UPLINK_BY_NAME)
         self.last_emit = {}
         self._persistent_payloads = {}
         self._subscription_lock = threading.RLock()
@@ -507,7 +533,7 @@ class ServerNode(Node):
         activate = sorted(
             topic
             for topic in topics
-            if topic != BATTERY_TOPIC and topic in self._uplink_specs
+            if topic != BATTERY_TOPIC and topic in UPLINK_BY_NAME
         )
         if not activate:
             return
@@ -515,7 +541,7 @@ class ServerNode(Node):
             for name in activate:
                 if name in self._uplink_subscriptions:
                     continue
-                spec = self._uplink_specs[name]
+                spec = UPLINK_BY_NAME[name]
                 self._uplink_subscriptions[name] = self.create_subscription(
                     spec.message_cls,
                     spec.name,
@@ -594,14 +620,10 @@ class ServerNode(Node):
             else:
                 payload = serialize_message(msg)
             if persistent:
-                if self._persistent_payloads.get(spec.name) == payload:
+                payload_key = persistent_key(spec.name, payload)
+                if self._persistent_payloads.get(spec.name) == payload_key:
                     return
-                self._persistent_payloads[spec.name] = payload
-            # Keep both cylinders through coalescing and reconnect snapshots.
-            marker_id = None
-            if spec.name == "/self_inflation":
-                marker = msg if isinstance(msg, Marker) else deserialize_message(payload, Marker)
-                marker_id = marker.id
+                self._persistent_payloads[spec.name] = payload_key
             frame = EncodedFrame(
                 spec.name,
                 encode_frame(
@@ -611,7 +633,6 @@ class ServerNode(Node):
                     spec.compress,
                 ),
                 is_heavy_topic(spec.name),
-                marker_id,
             )
             self.store.push(frame, persistent)
         except Exception:
@@ -645,14 +666,13 @@ def serve_connection(conn, peer, node):
         return
 
     if subscriptions is not None:
-        known = {topic.name for topic in UPLINK}
-        unknown = subscriptions - known
+        unknown = subscriptions - UPLINK_BY_NAME.keys()
         if unknown:
             node.get_logger().warning(
                 "client %s requested unknown topics: %s"
                 % (peer, ", ".join(sorted(unknown)))
             )
-        subscriptions &= known
+        subscriptions &= UPLINK_BY_NAME.keys()
 
     session = ClientSession(conn, peer, subscriptions)
     node.get_logger().info(
@@ -876,26 +896,29 @@ class ClientNode(Node):
                 self.get_logger().error("send %s failed: %s" % (spec.name, exc))
 
     def publish_uplink(self, topic, type_name, payload):
-        message_cls = TYPE_MAP.get(type_name)
-        if message_cls is None:
-            self.get_logger().warning("unknown message type %s" % type_name)
+        spec = UPLINK_BY_NAME.get(topic)
+        if spec is None or spec.type_name != type_name:
+            self.get_logger().warning(
+                "drop uplink %s with unexpected type %s" % (topic, type_name)
+            )
             return
+        message_cls = spec.message_cls
         with self._publisher_lock:
             publisher = self._topic_publishers.get(topic)
             if publisher is None:
-                spec = next((item for item in UPLINK if item.name == topic), None)
-                profile = spec.profile if spec is not None else "reliable"
-                qos = output_qos(profile)
-                if message_cls is Marker:
+                qos = output_qos(spec.profile)
+                if message_cls in (Marker, MarkerArray):
                     qos.depth = 10
                 publisher = self.create_publisher(message_cls, topic, qos)
                 self._topic_publishers[topic] = publisher
         message = deserialize_message(payload, message_cls)
-        # A paired footprint can arrive later than its 200 ms ROS lifetime.
-        # Keep a finite expiry so a disconnected viewer drops stale markers.
-        if (topic == "/self_inflation" and message.lifetime.sec == 0
-                and message.lifetime.nanosec == 200_000_000):
-            message.lifetime.nanosec = 900_000_000
+        # Preserve the paired footprint while giving a disconnected viewer a
+        # finite expiry instead of leaving permanently stale cylinders.
+        if topic == "/self_inflation":
+            for marker in message.markers:
+                if (marker.lifetime.sec == 0 and
+                        marker.lifetime.nanosec == 200_000_000):
+                    marker.lifetime.nanosec = 900_000_000
         publisher.publish(message)
 
 
@@ -921,13 +944,13 @@ def run_client(args):
     last_report = time.monotonic()
     requested_topics = parse_topic_filter(args.topics)
     if requested_topics is not None:
-        unknown = requested_topics - {topic.name for topic in UPLINK}
+        unknown = requested_topics - UPLINK_BY_NAME.keys()
         if unknown:
             node.get_logger().warning(
                 "ignoring unknown uplink topics: %s"
                 % ", ".join(sorted(unknown))
             )
-        requested_topics &= {topic.name for topic in UPLINK}
+        requested_topics &= UPLINK_BY_NAME.keys()
     node.get_logger().info(
         "requested uplink topics: %s"
         % ("all" if requested_topics is None else len(requested_topics))
