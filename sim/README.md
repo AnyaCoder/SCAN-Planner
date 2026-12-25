@@ -72,12 +72,17 @@ node reclips triangles to the current body slab after height changes and
 checks both swept cylinders before integrating commands, including lateral,
 turning, and vertical motion. If a combined command is blocked, safe rotation
 and safe translation are checked independently before stopping motion.
-Horizontal translation also uses character-controller style autostep:
-if the normal sweep is blocked, the simulator searches upward within the
-existing `max_step_height + terrain_step_tolerance` budget for a collision-free
-lift and rechecks the full swept path. A riser inside that budget is
-crossable; taller walls, railings and furniture remain blocking. The normal
-height follower still owns the base-height trajectory.
+When horizontal translation is blocked, the simulator searches along the
+movement direction for the nearest supported higher tread within the existing
+`max_step_height + terrain_step_tolerance` budget and snaps only to a
+collision-free landing. A blocked horizontal sweep also probes the smallest
+hypothetical lift that clears it, then commits that lift together with the
+horizontal motion so the actual collision slab matches the probe. If a height
+correction still reaches a side wall, `escapeWithoutReverseAtBaseZ` searches only
+the forward semicircle in 15-degree steps for the shortest direct exit before
+committing the lift. No candidate has a backward component, so a wall spanning
+the front blocks the correction instead of backing the base up, and existing
+contacts are never moved automatically.
 The simulator overrides the planner profile in
 `sim/config/virtual_runtime.yaml`. The planner, RViz markers and motion
 checks share a radius of 0.215 m and center offset of 0.20 m. The

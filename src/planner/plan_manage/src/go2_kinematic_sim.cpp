@@ -53,6 +53,18 @@ public:
     if (!std::isfinite(collision_step_height_) ||
         collision_step_height_ < 0.0)
       throw std::invalid_argument("collision_step_height must be non-negative");
+    collision_escape_distance_ = declare_parameter<double>(
+        "collision_escape_distance", collision_escape_distance_);
+    if (!std::isfinite(collision_escape_distance_) ||
+        collision_escape_distance_ <= 0.0)
+      throw std::invalid_argument(
+          "collision_escape_distance must be positive");
+    collision_escape_margin_ = declare_parameter<double>(
+        "collision_escape_margin", collision_escape_margin_);
+    if (!std::isfinite(collision_escape_margin_) ||
+        collision_escape_margin_ < 0.0)
+      throw std::invalid_argument(
+          "collision_escape_margin must be non-negative");
     const auto path = declare_parameter<std::string>("collision_scene", "");
     if (!path.empty())
     {
@@ -163,22 +175,6 @@ private:
     const auto correction = desired_base_height_.correction(
         z_, monotonicSeconds(), dt, max_vertical_speed_,
         desired_base_height_timeout_);
-    if (correction && std::abs(*correction) > 1e-9)
-    {
-      if (!collision_ ||
-          !collision_->blockedVertical(x_, y_, yaw_, *correction))
-      {
-        z_ += *correction;
-        if (collision_)
-          collision_->setBaseZ(z_);
-      }
-      else
-      {
-        RCLCPP_WARN_THROTTLE(
-            get_logger(), *get_clock(), 1000,
-            "Go2 vertical motion blocked by scene");
-      }
-    }
     double vx = vx_cmd_, vy = vy_cmd_, wz = vyaw_cmd_;
     if ((current_time - last_cmd_time_).seconds() > cmd_timeout_)
       vx = vy = wz = 0.0;
@@ -190,33 +186,73 @@ private:
         std::hypot(vx_world, vy_world) > 1e-9;
     const bool has_command =
         has_translation || std::abs(wz) > 1e-9;
+    const double requested_direction_x = vx_world;
+    const double requested_direction_y = vy_world;
+    const auto snap_to_step = [&]() {
+      double landing_x = 0.0;
+      double landing_y = 0.0;
+      double landing_z = 0.0;
+      if (!has_translation ||
+          !collision_->stepUpLanding(
+              x_, y_, yaw_,
+              requested_direction_x, requested_direction_y,
+              landing_x, landing_y, landing_z))
+        return false;
+      x_ = landing_x;
+      y_ = landing_y;
+      z_ = landing_z;
+      collision_->setBaseZ(z_);
+      RCLCPP_INFO_THROTTLE(
+          get_logger(), *get_clock(), 1000,
+          "Go2 snapped onto next step at z=%.3f", z_);
+      publishOdom(current_time, 0.0, 0.0, 0.0, 0.0);
+      return true;
+    };
+    if (collision_ && has_translation &&
+        collision_->collides(x_, y_, yaw_) &&
+        snap_to_step())
+      return;
+    if (correction && std::abs(*correction) > 1e-9)
+    {
+      if (!collision_ ||
+          !collision_->blockedVertical(x_, y_, yaw_, *correction))
+      {
+        z_ += *correction;
+        if (collision_)
+          collision_->setBaseZ(z_);
+      }
+      else
+      {
+        const double target_z = z_ + *correction;
+        double escape_x = 0.0, escape_y = 0.0;
+        if (collision_->escapeWithoutReverseAtBaseZ(
+                x_, y_, yaw_, target_z,
+                collision_escape_distance_,
+                collision_escape_margin_,
+                escape_x, escape_y) &&
+            !collision_->blockedVertical(
+                escape_x, escape_y, yaw_, *correction))
+        {
+          const double rebound =
+              std::hypot(escape_x - x_, escape_y - y_);
+          x_ = escape_x;
+          y_ = escape_y;
+          z_ = target_z;
+          collision_->setBaseZ(z_);
+          RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 1000,
+              "Go2 vertical motion bounced clear by %.3f m", rebound);
+        }
+        else
+        {
+          RCLCPP_WARN_THROTTLE(
+              get_logger(), *get_clock(), 1000,
+              "Go2 vertical motion blocked by scene");
+        }
+      }
+    }
     if (collision_ && has_command && dt > 0.0)
     {
-      const double requested_direction_x = vx_world;
-      const double requested_direction_y = vy_world;
-      const auto snap_to_step = [&]() {
-        double landing_x = 0.0;
-        double landing_y = 0.0;
-        double landing_z = 0.0;
-        if (!has_translation ||
-            !collision_->stepUpLanding(
-                x_, y_, yaw_,
-                requested_direction_x, requested_direction_y,
-                landing_x, landing_y, landing_z))
-          return false;
-        x_ = landing_x;
-        y_ = landing_y;
-        z_ = landing_z;
-        collision_->setBaseZ(z_);
-        RCLCPP_INFO_THROTTLE(
-            get_logger(), *get_clock(), 1000,
-            "Go2 snapped onto next step at z=%.3f", z_);
-        publishOdom(current_time, 0.0, 0.0, 0.0, 0.0);
-        return true;
-      };
-      if (collision_->collides(x_, y_, yaw_) && snap_to_step())
-        return;
-
       const auto motion = collision_->resolveMotion(
           x_, y_, yaw_, vx_world * dt, vy_world * dt, wz * dt);
       vx_world = motion.dx / dt;
@@ -242,6 +278,11 @@ private:
             get_logger(), *get_clock(), 1000,
             "Go2 motion blocked by scene");
       }
+      if (motion.lift > 0.0)
+      {
+        z_ += motion.lift;
+        collision_->setBaseZ(z_);
+      }
     }
     x_ += vx_world * dt;
     y_ += vy_world * dt;
@@ -263,6 +304,8 @@ private:
   double max_vertical_speed_{1.5}, cmd_timeout_{0.3};
   double desired_base_height_timeout_{0.25};
   double collision_step_height_{0.0};
+  double collision_escape_distance_{0.10};
+  double collision_escape_margin_{0.0};
   bool publish_tf_{false};
   std::string frame_id_, child_frame_id_;
   rclcpp::Time last_cmd_time_{0, 0, RCL_ROS_TIME};

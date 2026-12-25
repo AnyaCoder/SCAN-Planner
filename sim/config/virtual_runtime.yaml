@@ -22,6 +22,8 @@ go2_kinematic_sim:
     init_y: 0.0
     init_z: 0.0
     init_yaw: 0.0
+    collision_escape_distance: 0.10
+    collision_escape_margin: 0.05
     publish_tf: true
     frame_id: world
     child_frame_id: base

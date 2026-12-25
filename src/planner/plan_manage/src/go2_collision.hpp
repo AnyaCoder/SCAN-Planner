@@ -9,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -391,6 +392,7 @@ class Go2Collision
     double dy{0.0};
     double angle{0.0};
     Mode mode{Mode::kStopped};
+    double lift{0.0};
   };
 
   Go2Collision(double base_z, double radius, double offset, double down, double up,
@@ -656,8 +658,12 @@ class Go2Collision
       return {};
     if (!blocked(x, y, yaw, dx, dy, angle))
       return {dx, dy, angle, Motion::Mode::kCombined};
-    if (has_translation && stepMotionClear(x, y, yaw, dx, dy, angle))
-      return {dx, dy, angle, Motion::Mode::kCombined};
+    if (has_translation)
+    {
+      if (const auto lift = stepMotionClear(x, y, yaw, dx, dy, angle);
+          lift.has_value())
+        return {dx, dy, angle, Motion::Mode::kCombined, *lift};
+    }
 
     // A combined command must not turn both channels into a deadlock. Finish
     // an otherwise safe rotation first, then fall back to translation alone.
@@ -666,6 +672,82 @@ class Go2Collision
     if (has_translation && !blocked(x, y, yaw, dx, dy, 0.0))
       return {dx, dy, 0.0, Motion::Mode::kTranslationOnly};
     return {};
+  }
+
+  bool escapeWithoutReverseAtBaseZ(
+      double x, double y, double yaw, double base_z,
+      double max_distance, double margin,
+      double& escape_x, double& escape_y) const
+  {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(yaw) ||
+        !std::isfinite(base_z) || !std::isfinite(max_distance) ||
+        !std::isfinite(margin) || max_distance <= 0.0 || margin < 0.0 ||
+        !collidesAtBaseZ(x, y, yaw, base_z, margin))
+      return false;
+    constexpr double kSearchStep = 0.01;
+    const int distance_count =
+        std::max(1, static_cast<int>(std::ceil(max_distance / kSearchStep)));
+    constexpr int kHalfDirectionCount = 6;
+    constexpr int kDirectionCount = 2 * kHalfDirectionCount + 1;
+    constexpr double kDirectionStep = M_PI / (2 * kHalfDirectionCount);
+    std::array<double, kDirectionCount> direction_x{};
+    std::array<double, kDirectionCount> direction_y{};
+    for (int i = 0; i < kDirectionCount; ++i)
+    {
+      const double heading =
+          yaw + (i - kHalfDirectionCount) * kDirectionStep;
+      direction_x[i] = std::cos(heading);
+      direction_y[i] = std::sin(heading);
+    }
+    for (int distance_index = 1; distance_index <= distance_count;
+         ++distance_index)
+    {
+      const double distance =
+          std::min(max_distance, distance_index * kSearchStep);
+      // Cover the forward semicircle only: no candidate can move the base
+      // backward like an automatic reversal recovery.
+      for (int i = 0; i < kDirectionCount; ++i)
+      {
+        const double candidate_x =
+            x + distance * direction_x[i];
+        const double candidate_y =
+            y + distance * direction_y[i];
+        if (collidesAtBaseZ(
+                candidate_x, candidate_y, yaw, base_z, margin))
+          continue;
+
+        // The escape step must be a direct exit, not a jump across a wall.
+        bool escaped = false;
+        bool reentered = false;
+        for (int sample = 1; sample < distance_index; ++sample)
+        {
+          const double fraction =
+              static_cast<double>(sample) / distance_index;
+          const double sample_x = x + fraction * (candidate_x - x);
+          const double sample_y = y + fraction * (candidate_y - y);
+          if (collidesAtBaseZ(
+                  sample_x, sample_y, yaw, base_z, margin))
+          {
+            if (escaped)
+            {
+              reentered = true;
+              break;
+            }
+          }
+          else
+          {
+            escaped = true;
+          }
+        }
+        if (reentered)
+          continue;
+
+        escape_x = candidate_x;
+        escape_y = candidate_y;
+        return true;
+      }
+    }
+    return false;
   }
 
  private:
@@ -733,20 +815,19 @@ class Go2Collision
     return halfBlocked(-0.25) || halfBlocked(0.25);
   }
 
-  bool stepMotionClear(
+  std::optional<double> stepMotionClear(
       double x, double y, double yaw, double dx, double dy,
       double angle) const
   {
     if (step_height_ <= 0.0)
-      return false;
+      return std::nullopt;
     constexpr double kStepSample = 0.01;
     const int sample_count =
         std::max(1, static_cast<int>(std::ceil(step_height_ / kStepSample)));
-    // Character-controller style step offset: a blocked horizontal sweep may
-    // continue if a small vertical lift clears it without hitting headroom.
-    // The height follower remains responsible for the normal base-height
-    // trajectory; this only distinguishes climbable risers from high walls.
-    for (int i = sample_count; i >= 1; --i)
+    // Probe with a temporary lift, choosing the smallest height that clears
+    // the swept movement. The caller must commit the returned lift together
+    // with the horizontal motion so the real body slab matches this probe.
+    for (int i = 1; i <= sample_count; ++i)
     {
       const double lift =
           std::min(step_height_, static_cast<double>(i) * kStepSample);
@@ -754,9 +835,9 @@ class Go2Collision
         continue;
       if (!blockedAtBaseZ(
               x, y, yaw, dx, dy, angle, base_z_ + lift))
-        return true;
+        return lift;
     }
-    return false;
+    return std::nullopt;
   }
 };
 }  // namespace scan_planner
