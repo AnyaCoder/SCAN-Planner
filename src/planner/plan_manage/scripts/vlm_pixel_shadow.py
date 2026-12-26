@@ -50,7 +50,6 @@ from vlm_common import (
     query_json,
 )
 from vlm_ground_projection import (
-    estimate_lidar_ray_depth as estimate_lidar_ray_depth,
     ground_intersection as intersect_ground,
     ground_plane,
     lidar_target_for_ray as refine_lidar_target,
@@ -443,7 +442,6 @@ class VlmPixelShadow(Node):
         self.inspection_yaw = None
         self.inspection_travel_deg = 0.0
         self.latest_odom_pose = None
-        self.next_request_reason = "initial navigation request"
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
 
@@ -948,7 +946,6 @@ class VlmPixelShadow(Node):
                 self.decision_history_world = (
                     self.decision_history_world[-200:]
                 )
-            self.next_request_reason = "next navigation decision"
         if is_turn:
             result["turn_decision"] = assistant_data
         else:
@@ -1095,7 +1092,6 @@ class VlmPixelShadow(Node):
             ):
                 return
             query_generation = self.query_generation
-            request_reason = self.next_request_reason
             request_mode = self.mission_request_mode
             cancel_event = QueryCancellation()
             self.active_cancel_event = cancel_event
@@ -1106,7 +1102,6 @@ class VlmPixelShadow(Node):
             target=self.query_worker,
             args=(
                 query_generation,
-                request_reason,
                 request_mode,
                 cancel_event,
             ),
@@ -1117,7 +1112,6 @@ class VlmPixelShadow(Node):
     def query_worker(
         self,
         query_generation,
-        request_reason,
         request_mode,
         cancel_event,
     ):
@@ -1421,9 +1415,6 @@ class VlmPixelShadow(Node):
                 self.last_query_at = 0.0
                 self.last_topdown_mtime_ns = None
                 self.query_generation += 1
-                self.next_request_reason = (
-                    "fresh camera decision after approved in-place turn"
-                )
                 self.turn_in_progress = False
                 self.busy = False
             markers = MarkerArray()
@@ -1566,7 +1557,6 @@ class VlmPixelShadow(Node):
     def prepare_fresh_query(
         self,
         mode,
-        reason,
         force_inspect=False,
     ):
         with self.lock:
@@ -1582,7 +1572,6 @@ class VlmPixelShadow(Node):
             self.last_query_at = 0.0
             self.last_topdown_mtime_ns = None
             self.query_generation += 1
-            self.next_request_reason = reason
             self.mission_request_mode = mode
             self.mission_query_requested = True
             self.force_inspect_next = bool(force_inspect)
@@ -1613,7 +1602,6 @@ class VlmPixelShadow(Node):
                 self.last_passage_xy = None
                 self.chat_history.clear()
                 self.decision_history_world.clear()
-                self.next_request_reason = "operator cleared VLM memory"
                 self.last_topdown_mtime_ns = None
             image = cv2.imread(
                 str(self.args.topdown_image_path), cv2.IMREAD_COLOR
@@ -1651,11 +1639,6 @@ class VlmPixelShadow(Node):
             )
             had_target = self.prepare_fresh_query(
                 "inspection_decision" if retry_inspection else "navigation",
-                (
-                    "mission requested a fresh camera decision"
-                    if command == "reselect"
-                    else "mission requested a 360-degree inspection check"
-                ),
                 force_inspect=command == "inspect",
             )
             if had_target is None:
@@ -2677,7 +2660,7 @@ class VlmPixelShadow(Node):
                 navigation_metadata=navigation_metadata,
             )
 
-        topdown_decision, result = run_request(
+        _, result = run_request(
             "topdown_localization",
             "TOPDOWN_LOCALIZATION_SYSTEM_PROMPT",
             TOPDOWN_LOCALIZATION_SYSTEM_PROMPT,

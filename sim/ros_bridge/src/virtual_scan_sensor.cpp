@@ -403,19 +403,26 @@ class VirtualScanSensor : public rclcpp::Node
 public:
   VirtualScanSensor()
       : Node("virtual_scan_sensor"),
+        cloud_topic_(declare_parameter<std::string>(
+            "cloud_topic", "/LIO/clouds_lidar")),
+        vehicle_odom_topic_(declare_parameter<std::string>(
+            "vehicle_odom_topic", "/LIO/odom_vehicle")),
+        sensor_odom_topic_(declare_parameter<std::string>(
+            "sensor_odom_topic", "/LIO/odom_imu")),
+        input_pose_topic_(declare_parameter<std::string>(
+            "input_pose_topic", "/quad_0/body_pose")),
+        world_frame_(declare_parameter<std::string>(
+            "world_frame", "world")),
+        base_frame_(declare_parameter<std::string>(
+            "base_frame", "base")),
+        sensor_frame_(declare_parameter<std::string>(
+            "sensor_frame", "body")),
         socket_path_(declare_parameter<std::string>(
             "gpu_socket", "/workspace/sim/run/gpu_cloud.sock")),
         pose_state_path_(declare_parameter<std::string>(
             "pose_state_path", "/workspace/sim/run/agent_pose.bin")),
         cloud_client_(socket_path_)
   {
-    cloud_topic_ = declare_parameter<std::string>("cloud_topic", "/LIO/clouds_lidar");
-    vehicle_odom_topic_ = declare_parameter<std::string>("vehicle_odom_topic", "/LIO/odom_vehicle");
-    sensor_odom_topic_ = declare_parameter<std::string>("sensor_odom_topic", "/LIO/odom_imu");
-    input_pose_topic_ = declare_parameter<std::string>("input_pose_topic", "/quad_0/body_pose");
-    world_frame_ = declare_parameter<std::string>("world_frame", "world");
-    base_frame_ = declare_parameter<std::string>("base_frame", "base");
-    sensor_frame_ = declare_parameter<std::string>("sensor_frame", "body");
     primary_min_range_m_ = declare_parameter<double>("primary_min_range_m", 0.5);
     secondary_min_range_m_ = declare_parameter<double>("secondary_min_range_m", 0.05);
     max_range_m_ = declare_parameter<double>("max_range_m", 10.0);

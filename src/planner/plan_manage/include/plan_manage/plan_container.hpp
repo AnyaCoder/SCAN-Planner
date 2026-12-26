@@ -20,12 +20,13 @@ namespace scan_planner
     PolynomialTraj global_traj_;
     vector<UniformBspline> local_traj_;
 
-    double global_duration_;
-    rclcpp::Time global_start_time_;
-    double local_start_time_, local_end_time_;
-    double time_increase_;
-    double last_time_inc_;
-    double last_progress_time_;
+    double global_duration_{0.0};
+    rclcpp::Time global_start_time_{0, 0, RCL_ROS_TIME};
+    double local_start_time_{-1.0};
+    double local_end_time_{-1.0};
+    double time_increase_{0.0};
+    double last_time_inc_{0.0};
+    double last_progress_time_{0.0};
 
     GlobalTrajData(/* args */) {}
 

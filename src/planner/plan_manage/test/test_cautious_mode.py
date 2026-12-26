@@ -39,9 +39,8 @@ class TestCautiousMode(unittest.TestCase):
         mode = []
         commands = []
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        subscriptions = [
-            node.create_subscription(Bool, "/planning/cautious_mode", lambda m: mode.append(m.data), qos),
-            node.create_subscription(Twist, "/cautious_test/cmd_vel", lambda m: commands.append(m), 100)]
+        node.create_subscription(Bool, "/planning/cautious_mode", lambda m: mode.append(m.data), qos)
+        node.create_subscription(Twist, "/cautious_test/cmd_vel", lambda m: commands.append(m), 100)
         command_pub = node.create_publisher(String, "/planning/navigation_command", 10)
         odom_pub = node.create_publisher(Odometry, "/cautious_test/odom", 10)
         spline_pub = node.create_publisher(Bspline, "/cautious_test/bspline", 10)
