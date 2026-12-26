@@ -116,6 +116,20 @@ with `ASTRA_WEB_HOST=10.126.56.7` and `--port 10002`. The workstation's
 the Foxy workspace root with the virtual bridge listening on the A4000.
 Keep all three processes in the same isolated domain.
 
+Restart the complete virtual viewer stack with one command:
+
+```bash
+./tools/start_virtual_rviz.sh
+```
+
+The script restarts the A4000 GPU cloud service, virtual SCAN stack and Astra,
+then starts the domain-87 bridge client, Astra candidate publisher and RViz.
+It starts RViz through `rviz.launch.py` so the `2.5D Goal Pose` tool receives
+the planner's body-height and grid-resolution parameters, and it fails if the
+virtual pose and Astra pose diverge. Override
+`SCAN_A4000_HOST`, `SCAN_VIRTUAL_ROS_DOMAIN_ID`, or pass a remote episode
+manifest path when needed.
+
 ```bash
 source /opt/ros/foxy/setup.bash
 source install/local_setup.bash
